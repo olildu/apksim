@@ -24,6 +24,7 @@ CHECKS = [
     ("network tap check", ["scripts/check-net-tap.sh"]),
     ("h2 check", ["scripts/check-h2-tunnel.sh"]),
     ("Heap trim check", ["scripts/check-heap-trim.sh"]),
+    ("Register x18 kept", ["scripts/check-x18.sh"]),
     ("device inspector check", ["scripts/check-device-proxy.sh", f"{DEBUG_APK}=yes"]),
     ("device inspector check, overlapping runs", ["scripts/check-proxy-watchdogs.sh"]),
     ("apksim avd", ["scripts/check-avd.sh"]),

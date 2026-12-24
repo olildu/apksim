@@ -338,7 +338,9 @@ final class Standby {
       String[] main = Main.launchArgs;
       if (main == null) return "the launch's arguments are not known";
       List<String> cmd = new ArrayList<>();
-      cmd.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+      // The launcher this process runs on: bin/java.sdk12 keeps x18 for old native libraries (scripts/x18-java.sh).
+      cmd.add(ProcessHandle.current().info().command()
+          .orElse(Path.of(System.getProperty("java.home"), "bin", "java").toString()));
       // The startup cache of the launch's own APK (ApkAot) holds that build's classes, first on the class path: not for a
       // build `adb install` put in place, which starts with the runtime's (the launcher leaves it out too).
       boolean update = state.startsWith("update=") || state.contains(";update=");

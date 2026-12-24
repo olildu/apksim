@@ -51,3 +51,4 @@ fi
 # The launcher runs the JDK it was built with (it reads this with a builtin: no fork per launch).
 # A JDK inside this folder (setup's work/jdk-24) is recorded relative to it, so moving the folder keeps it.
 if [[ "$(uname -s)" == Darwin ]]; then printf '%s\n' "${JDK#"$ROOT/"}" > "$ROOT/work/jdk.path"; fi
+"$ROOT/scripts/x18-java.sh"

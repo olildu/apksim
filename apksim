@@ -160,6 +160,8 @@ find_java() {
         [[ -n "$jh" && -x "$jh/bin/java" ]] && break
       done
       JAVA="$jh/bin/java"
+      # The one that keeps x18 for old native libraries, where the build made it (scripts/x18-java.sh).
+      if [[ -x "$JAVA.sdk12" ]]; then JAVA="$JAVA.sdk12"; fi
     fi
   else
     JAVA="${APKSIM_JAVA:-${JAVA_HOME:+$JAVA_HOME/bin/}java}"

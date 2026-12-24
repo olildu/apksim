@@ -895,6 +895,12 @@ outside RELRO needs the move on Mac. The test app has both cases in loader-fixtu
 rewriting a particular reference will succeed or whether a missing import will be called.
 
 ## Rules
+- macOS clears register x18 at any switch to the kernel, unless the process's main executable is marked with an SDK
+  before 13 (measured on macOS 26, arm64). Android's ABI reserves x18 too, but GCC 4.9 (NDKs before r18) used it for
+  values: OpenCV 3.4.1's `libopencv_java3.so` read 0 back and crashed, at a different moment each run. Temurin's
+  `bin/java` is marked 14, so `scripts/x18-java.sh` (`build.sh`) makes `bin/java.sdk12` beside it, the same launcher
+  marked 12, and `apksim` starts that one; an app's own restart keeps it (`Standby`). `APKSIM_JAVA` still wins. Only a
+  JDK in `work/` gets it, and a packaged release does not. `scripts/check-x18.sh` counts lost values.
 - macOS (16 KB pages) never makes a page writable and executable at once: `mprotect`/`mmap` refuse RWX, and MAP_JIT
   memory is writable or executable per thread, never both (checked: a thread executing a MAP_JIT page it may write
   faults). A 4 KB-aligned `.so` (an NDK before r27) has 16 KB pages holding the end of its code and what lld put
