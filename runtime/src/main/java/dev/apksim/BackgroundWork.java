@@ -4,16 +4,23 @@ import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
 import android.app.Service;
+import android.app.job.IJobCallback;
+import android.app.job.IJobService;
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
 import android.app.job.JobScheduler;
 import android.app.job.JobService;
+import android.app.job.JobWorkItem;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
+import android.os.Binder;
+import android.os.RemoteException;
 import android.os.SystemClock;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,7 +45,7 @@ final class BackgroundWork {
   private final Map<ComponentName, Integer> queued = new ConcurrentHashMap<>();
   private final Map<Integer, Long> firstSeen = new HashMap<>();  // job id -> uptime it was first seen
   private final Map<Integer, Long> lastRun = new HashMap<>();
-  private final Map<Integer, ServiceController<? extends Service>> runningJobs = new HashMap<>();
+  private final Map<Integer, RunningJob> runningJobs = new HashMap<>();
   private int startId;
 
   private BackgroundWork(Application app) {
@@ -168,8 +175,8 @@ final class BackgroundWork {
     long now = SystemClock.uptimeMillis();
     String result = force >= 0 ? Answers.failed("no pending job " + force) : null;
     runningJobs.entrySet().removeIf(e -> {
-      if (!shadowOf((JobService) e.getValue().get()).getIsJobFinished()) return false;
-      finished(js, e.getKey(), e.getValue());
+      if (!e.getValue().finished()) return false;
+      finished(js, e.getKey(), e.getValue().service);
       return true;
     });
     for (JobInfo j : js.getAllPendingJobs()) {
@@ -189,20 +196,74 @@ final class BackgroundWork {
     try {
       Class<? extends Service> cls = Class.forName(j.getService().getClassName(), true, app.getClassLoader()).asSubclass(Service.class);
       ServiceController<? extends Service> c = Robolectric.buildService(cls).create();
-      JobParameters p = new JobParameters(null, null, j.getId(), j.getExtras(), j.getTransientExtras(), j.getClipData(), 0, false,
-          j.isExpedited(), j.isUserInitiated(), null, null, null);
+      RunningJob running = new RunningJob(c);
+      JobParameters p = new JobParameters(running.callback(), null, j.getId(), j.getExtras(), j.getTransientExtras(),
+          j.getClipData(), 0, false, j.isExpedited(), j.isUserInitiated(), null, null, null);
       lastRun.put(j.getId(), SystemClock.uptimeMillis());
       System.err.println("[apksim] job " + j.getId() + " runs in " + j.getService().getShortClassName());
-      boolean more = ((JobService) c.get()).onStartJob(p);
+      boolean more = true;
+      if (c.get() instanceof JobService s) {
+        more = s.onStartJob(p);
+      } else {
+        // Any service whose binder is a JobServiceEngine's (AndroidX's JobIntentService); it answers through `running`.
+        IJobService engine = IJobService.Stub.asInterface(c.get().onBind(new Intent().setComponent(j.getService())));
+        if (engine == null) throw new IllegalStateException(j.getService().getShortClassName() + " has no job binder");
+        engine.startJob(p);
+      }
       if (more) {
-        runningJobs.put(j.getId(), c);
+        runningJobs.put(j.getId(), running);
       } else {
         finished(js, j.getId(), c);
       }
       return "ran job " + j.getId();
-    } catch (ReflectiveOperationException | RuntimeException e) {
+    } catch (ReflectiveOperationException | RemoteException | RuntimeException e) {
       System.err.println("[apksim] job " + j.getId() + " failed: " + e);
       return Answers.failed("job " + j.getId() + " failed: " + e);
+    }
+  }
+
+  /** A job under way, and JobServiceContext's side of it: the work enqueued with it, and when it is over. */
+  private static final class RunningJob {
+    final ServiceController<? extends Service> service;
+    private final Set<Integer> executing = new HashSet<>();  // work handed out and not completed; guarded by this
+    private volatile boolean over;
+
+    RunningJob(ServiceController<? extends Service> service) {
+      this.service = service;
+    }
+
+    boolean finished() {
+      return over || (service.get() instanceof JobService s && shadowOf(s).getIsJobFinished());
+    }
+
+    /** What the job's JobParameters and JobServiceEngine report to, from any thread. */
+    Binder callback() {
+      Binder binder = new Binder();
+      binder.attachInterface((IJobCallback) Proxy.newProxyInstance(IJobCallback.class.getClassLoader(),
+          new Class<?>[] {IJobCallback.class}, (proxy, m, a) -> switch (m.getName()) {
+            case "asBinder" -> binder;
+            case "dequeueWork" -> dequeue((int) a[0]);
+            case "completeWork" -> complete((int) a[1]);
+            case "jobFinished" -> over = true;
+            case "acknowledgeStartMessage" -> (boolean) a[1] || (over = true);
+            case "hashCode" -> System.identityHashCode(proxy);
+            case "equals" -> proxy == a[0];
+            case "toString" -> "RunningJob";
+            default -> null;  // stop, network bytes and notifications: nothing here asks for them
+          }), "android.app.job.IJobCallback");
+      return binder;
+    }
+
+    /** No work left and none under way ends the job, as on a device. */
+    private synchronized JobWorkItem dequeue(int id) {
+      JobWorkItem work = over ? null : ShadowSimJobScheduler.dequeue(id);
+      if (work != null) executing.add(work.getWorkId());
+      else if (executing.isEmpty()) over = true;
+      return work;
+    }
+
+    private synchronized boolean complete(int workId) {
+      return executing.remove(workId);
     }
   }
 
@@ -211,7 +272,7 @@ final class BackgroundWork {
     SystemLimits.destroyed(c.get());
     JobInfo j = js.getPendingJob(id);
     if (j != null && !j.isPeriodic()) {
-      js.cancel(id);  // a one-off job is done once it finishes
+      ShadowSimJobScheduler.done(js, id);  // a one-off job is done once it finishes, unless more work was enqueued
       firstSeen.remove(id);
       lastRun.remove(id);
     }

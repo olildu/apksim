@@ -4,12 +4,21 @@ import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.content.pm.PackageManager;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.service.notification.StatusBarNotification;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.RemoteViews;
+import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.robolectric.RuntimeEnvironment;
 
 /**
  * Notifications the app posts. Robolectric keeps them in a list nobody looks at; here each new one shows as a
@@ -27,6 +36,8 @@ final class Notifications {
   private final Application app;
   private final NotificationManager manager;
   private final Map<Notification, Boolean> seen = new IdentityHashMap<>();
+  /** Keys of the notifications shown and still there: an update of one with FLAG_ONLY_ALERT_ONCE alerts no more. */
+  private Set<String> alerted = Set.of();
   private StatusBarNotification lastShown;
   /** The shell asked to hear of changes (`notifications watch`), and what it last heard. */
   private boolean watched;
@@ -51,15 +62,23 @@ final class Notifications {
         System.err.println("[apksim] system: notifications");
       }
     }
+    Set<String> before = alerted;
+    alerted = new HashSet<>();
     for (StatusBarNotification sbn : manager.getActiveNotifications()) {
       Notification n = sbn.getNotification();
+      if (before.contains(sbn.getKey())) alerted.add(sbn.getKey());
       if (seen.put(n, Boolean.TRUE) != null) continue;
+      if ((n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0 && before.contains(sbn.getKey())) {
+        if (lastShown != null && lastShown.getKey().equals(sbn.getKey())) lastShown = sbn;  // `open last`: its new intent
+        continue;
+      }
       if (!allowed()) {
         System.err.println("[apksim] notification not shown, POST_NOTIFICATIONS is not granted: " + title(n));
         continue;
       }
       System.err.println("[apksim] notification: " + title(n) + " — " + text(n));
       lastShown = sbn;
+      alerted.add(sbn.getKey());
       SimWindow.showBanner(label(), title(n), text(n));
     }
   }
@@ -252,13 +271,45 @@ final class Notifications {
     return String.valueOf(app.getApplicationInfo().loadLabel(app.getPackageManager()));
   }
 
+  /**
+   * The visible text of a notification that has only views of its own (setCustomContentView), top to bottom: the first
+   * line stands in for its title, the others for its text. Empty for one with a title or a text.
+   */
+  private static List<String> customLines(Notification n) {
+    if (n.extras.getCharSequence(Notification.EXTRA_TITLE) != null) return List.of();
+    if (n.extras.getCharSequence(Notification.EXTRA_TEXT) != null) return List.of();
+    RemoteViews views = n.headsUpContentView != null ? n.headsUpContentView
+        : n.contentView != null ? n.contentView : n.bigContentView;
+    if (views == null) return List.of();
+    List<String> lines = new ArrayList<>();
+    try {
+      Application app = RuntimeEnvironment.getApplication();
+      collectText(views.apply(app, new FrameLayout(app)), lines);
+    } catch (RuntimeException e) {
+      System.err.println("[apksim] notifications: cannot read its own views: " + e);
+    }
+    return lines;
+  }
+
+  private static void collectText(View v, List<String> lines) {
+    if (v.getVisibility() != View.VISIBLE) return;
+    if (v instanceof TextView t && !t.getText().toString().isBlank()) lines.add(t.getText().toString().trim());
+    if (v instanceof ViewGroup g) {
+      for (int i = 0; i < g.getChildCount(); i++) collectText(g.getChildAt(i), lines);
+    }
+  }
+
   private static String title(Notification n) {
     CharSequence t = n.extras.getCharSequence(Notification.EXTRA_TITLE);
-    return t == null ? "" : t.toString();
+    if (t != null) return t.toString();
+    List<String> lines = customLines(n);
+    return lines.isEmpty() ? "" : lines.get(0);
   }
 
   private static String text(Notification n) {
     CharSequence t = n.extras.getCharSequence(Notification.EXTRA_TEXT);
-    return t == null ? "" : t.toString();
+    if (t != null) return t.toString();
+    List<String> lines = customLines(n);
+    return lines.size() < 2 ? "" : String.join(" · ", lines.subList(1, lines.size()));
   }
 }

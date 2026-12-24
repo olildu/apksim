@@ -2,6 +2,7 @@ package dev.apksim;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.ActivityManager.RunningAppProcessInfo;
 import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -1040,6 +1041,8 @@ final class DeviceControls {
       Host.arrange(new java.util.ArrayList<>(stack), true);  // every visible one stopped and hidden
       if (why.equals("home")) app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
     });
+    processImportance(why.equals("lock") ? RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING
+        : RunningAppProcessInfo.IMPORTANCE_CACHED);
     hiddenBy = why;
     FrameStream.hidden(true);
     AgentEvents.note("screen", why);
@@ -1048,6 +1051,20 @@ final class DeviceControls {
     if (FrameStream.active()) FrameStream.placeholder(screen, w, h);
     SimWindow.present(screen);
     return "ok";
+  }
+
+  /**
+   * What ActivityManager says of the app's process (getRunningAppProcesses, getMyMemoryState). Firebase Messaging asks
+   * it whether the app is in front: a message is shown as a notification, or handed to Flutter's background handler,
+   * only when it is not.
+   */
+  private void processImportance(int importance) {
+    List<RunningAppProcessInfo> running =
+        app.getSystemService(android.app.ActivityManager.class).getRunningAppProcesses();
+    if (running == null) return;
+    for (RunningAppProcessInfo p : running) {
+      if (p.pid == android.os.Process.myPid()) p.importance = importance;
+    }
   }
 
   /**
@@ -1066,6 +1083,7 @@ final class DeviceControls {
     hiddenBy = null;
     FrameStream.hidden(false);
     AgentEvents.note("screen", "resume");
+    processImportance(RunningAppProcessInfo.IMPORTANCE_FOREGROUND);  // before onStart, as on a device
     ActivityController<? extends Activity> top = stack.peek();
     if (top != null) {
       Host.arrange(new java.util.ArrayList<>(stack), false);
