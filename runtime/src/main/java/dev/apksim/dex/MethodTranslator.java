@@ -3274,7 +3274,12 @@ final class MethodTranslator implements Opcodes {
       Map.entry("java/net/URL.openStream()Ljava/io/InputStream;",
           new String[] {"openStream", "(Ljava/net/URL;)Ljava/io/InputStream;"}),
       Map.entry("javax/net/ssl/HttpsURLConnection.setSSLSocketFactory(Ljavax/net/ssl/SSLSocketFactory;)V",
-          new String[] {"setSSLSocketFactory", "(Ljavax/net/ssl/HttpsURLConnection;Ljavax/net/ssl/SSLSocketFactory;)V"}));
+          new String[] {"setSSLSocketFactory", "(Ljavax/net/ssl/HttpsURLConnection;Ljavax/net/ssl/SSLSocketFactory;)V"}),
+      // The JDK's default verifier refuses every host: an app gets Android's, which reads the certificate.
+      Map.entry("javax/net/ssl/HttpsURLConnection.getDefaultHostnameVerifier()Ljavax/net/ssl/HostnameVerifier;",
+          new String[] {"defaultHostnameVerifier", "()Ljavax/net/ssl/HostnameVerifier;"}),
+      Map.entry("javax/net/ssl/HttpsURLConnection.getHostnameVerifier()Ljavax/net/ssl/HostnameVerifier;",
+          new String[] {"hostnameVerifier", "(Ljavax/net/ssl/HttpsURLConnection;)Ljavax/net/ssl/HostnameVerifier;"}));
 
   /**
    * App calls to javax.xml that Android's own XML classes answer (dev.apksim.AndroidXml): the factories of the parsers,
@@ -3442,7 +3447,8 @@ final class MethodTranslator implements Opcodes {
       mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/rec/Db", m.name(), "(L" + ownerName + ";" + m.descriptor().substring(1), false);
       return;
     }
-    if (opcode == INVOKEVIRTUAL && (ownerName.startsWith("java/net/") || ownerName.startsWith("javax/net/"))) {
+    if ((opcode == INVOKEVIRTUAL || opcode == INVOKESTATIC)
+        && (ownerName.startsWith("java/net/") || ownerName.startsWith("javax/net/"))) {
       String[] hook = NET_HOOKS.get(ownerName + "." + m.name() + m.descriptor());
       if (hook == null && "javax/net/ssl/SSLSocket".equals(ownerName)
           && ("connect".equals(m.name()) || "getInputStream".equals(m.name()) || "getOutputStream".equals(m.name()))) {

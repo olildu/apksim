@@ -523,8 +523,8 @@ Public API that still fails so, seen in a probe of 2026-12-21, no issue yet:
 `com.android.org.conscrypt.NativeCrypto` has the most such methods, and the probe found no public API that gets to one:
 `X509TrustManagerExtensions` and `SSLSockets` are shadowed; `SSLEngines` takes Conscrypt's engines only, and those here are
 the JDK's; `DevicePolicyManager`'s certificate store hashes names in Java; `KeyChain`'s keys and chains are refused before
-that ("User must be unlocked"). `SSLCertificateSocketFactory.createSocket` fails, but for another reason: it casts the JDK's socket
-to Conscrypt's (ClassCastException). No check fails for a new path onto such a native: `docs/stub-census.tsv` lists them
+that ("User must be unlocked"). `SSLCertificateSocketFactory`, which cast the JDK's socket to Conscrypt's, is shadowed
+too (instrumentation-tests.md). No check fails for a new path onto such a native: `docs/stub-census.tsv` lists them
 as `unshadowed`, and `scripts/stub-census.java` would be the place, beside `checkDescriptorCalls`.
 
 ## Services Robolectric lacks

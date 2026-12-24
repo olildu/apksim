@@ -773,6 +773,12 @@ singleTask/singleTop activity is delivered to its onNewIntent. More of a device'
   after the JDK's providers (`KeyStores`), and AES/GCM set up again with the same key and IV is allowed, as Android's
   provider allows it (`Ciphers`: unsafe, but what the app gets on a device); `android.net.ssl.SSLSockets` supports
   the JDK's TLS sockets, so OkHttp's Android platform sets ALPN and offers HTTP/2 (`ShadowSimSSLSockets`);
+  `android.net.SSLCertificateSocketFactory` (Firebase Realtime Database connects with it) makes the JDK's sockets, with
+  the app's trust and key managers: the framework's cast each to Conscrypt's (ClassCastException). The overloads given a
+  host name verify it, those given an address do not, as on a device, where the handshake timeout is ignored too
+  (`ShadowSimSSLCertificateSocketFactory`, `CertificateSocketFactoryTest`). Not done: session cache, channel ids, write
+  timeout. `HttpsURLConnection`'s default `HostnameVerifier` is Android's for an app (`Net.defaultHostnameVerifier`, the
+  framework jar's `OkHostnameVerifier`): the JDK's refuses every host, as the JDK checks names in the handshake;
   `android.net.http.X509TrustManagerExtensions` wraps the JDK's default trust manager, which the framework's refused
   (IllegalArgumentException: it wants Conscrypt's or a `checkServerTrusted(chain, authType, host)` overload; #815):
   a trust manager with that overload is called through it, as on a device (made accessible first: ART's reflection

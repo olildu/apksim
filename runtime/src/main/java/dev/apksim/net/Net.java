@@ -31,6 +31,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import javax.net.SocketFactory;
+import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -1271,6 +1272,26 @@ public final class Net {
     if (now instanceof FakeTlsSocket.Factory) c.setSSLSocketFactory(fakeFor(f));
     else if (now instanceof TrackingFactory) c.setSSLSocketFactory(trackingFactories.computeIfAbsent(f, TrackingFactory::new));
     else c.setSSLSocketFactory(f);
+  }
+
+  /** HttpsURLConnection.getDefaultHostnameVerifier for an app: Android's default, unless the app set its own. */
+  public static HostnameVerifier defaultHostnameVerifier() {
+    return androids(HttpsURLConnection.getDefaultHostnameVerifier());
+  }
+
+  /** A connection's verifier, which starts as the default one. */
+  public static HostnameVerifier hostnameVerifier(HttpsURLConnection c) {
+    return androids(c.getHostnameVerifier());
+  }
+
+  /**
+   * Android's verifier (the framework jar's own class) in place of the JDK's default, which answers false for every
+   * host: the JDK checks the name in the handshake and asks it only about a mismatch. The JDK's stays set, as its
+   * client checks names in the handshake only while it is.
+   */
+  private static HostnameVerifier androids(HostnameVerifier v) {
+    return v != null && v.getClass().getName().equals("javax.net.ssl.HttpsURLConnection$DefaultHostnameVerifier")
+        ? com.android.okhttp.internal.tls.OkHostnameVerifier.INSTANCE : v;
   }
 
   /** Remembers each socket its TLS is layered on (or opened by it), as Net.connect does for app sockets. */
