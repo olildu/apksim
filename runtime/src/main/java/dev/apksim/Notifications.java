@@ -31,10 +31,12 @@ import org.robolectric.RuntimeEnvironment;
  * {@code [apksim] system: notifications}, and {@code notifications shell} answers them all as base64 of a JSON array
  * (key, title, text, big text, sub text, time, ongoing, progress, the small icon as a white PNG, its color, the action
  * titles, whether it pops up as a heads-up); {@code open}, {@code action} and {@code dismiss} take a notification's key.
+ * {@code notifications shell full} adds the pictures and timers (NotificationPictures).
  */
 final class Notifications {
   private final Application app;
   private final NotificationManager manager;
+  private final NotificationPictures pictures;
   private final Map<Notification, Boolean> seen = new IdentityHashMap<>();
   /** Keys of the notifications shown and still there: an update of one with FLAG_ONLY_ALERT_ONCE alerts no more. */
   private Set<String> alerted = Set.of();
@@ -46,6 +48,7 @@ final class Notifications {
   Notifications(Application app) {
     this.app = app;
     manager = app.getSystemService(NotificationManager.class);
+    pictures = new NotificationPictures(app);
   }
 
   void tick() {
@@ -110,7 +113,7 @@ final class Notifications {
         return "ok";
       }
       case "shell" -> {
-        return shellList(allowed() ? all : List.of());
+        return shellList(allowed() ? all : List.of(), a.length > 2 && a[2].equals("full"));
       }
       case "action" -> {
         // action KEY N: the notification's Nth action button (from 1), as tapping it in the shade.
@@ -205,8 +208,13 @@ final class Notifications {
   }
 
   /** The notifications for the shell, as base64 of a JSON array (one line, whatever the texts hold). */
-  private String shellList(List<StatusBarNotification> all) {
+  private String shellList(List<StatusBarNotification> all, boolean full) {
     org.json.JSONArray out = new org.json.JSONArray();
+    if (full) {
+      Set<String> keys = new HashSet<>();
+      for (StatusBarNotification sbn : all) keys.add(sbn.getKey());
+      pictures.forgetAllBut(keys);
+    }
     for (StatusBarNotification sbn : all) {
       Notification n = sbn.getNotification();
       try {
@@ -215,7 +223,8 @@ final class Notifications {
         o.put("title", title(n));
         o.put("text", text(n));
         CharSequence big = n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
-        if (big != null) o.put("bigText", big.toString());
+        String lines = big != null ? big.toString() : styleLines(n);
+        if (lines != null) o.put("bigText", lines);
         CharSequence sub = n.extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
         if (sub != null) o.put("subText", sub.toString());
         o.put("when", n.when != 0 ? n.when : sbn.getPostTime());
@@ -237,12 +246,27 @@ final class Notifications {
         o.put("headsUp", importance >= NotificationManager.IMPORTANCE_HIGH || n.fullScreenIntent != null);
         String icon = smallIcon(n);
         if (icon != null) o.put("icon", icon);
+        if (full) pictures.describe(o, sbn.getKey(), sbn.getPostTime(), n);
         out.put(o);
       } catch (org.json.JSONException | RuntimeException e) {
         System.err.println("[apksim] notifications: cannot describe " + title(n) + ": " + e);
       }
     }
     return java.util.Base64.getEncoder().encodeToString(out.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
+  /** An inbox's lines, or a conversation's messages, one per line; null for other styles. */
+  private static String styleLines(Notification n) {
+    CharSequence[] inbox = n.extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+    if (inbox != null) return String.join("\n", inbox);
+    android.os.Parcelable[] messages = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+    if (messages == null) return null;
+    List<String> lines = new ArrayList<>();
+    for (Notification.MessagingStyle.Message m : Notification.MessagingStyle.Message.getMessagesFromBundleArray(messages)) {
+      CharSequence from = m.getSenderPerson() == null ? null : m.getSenderPerson().getName();
+      lines.add(from == null ? String.valueOf(m.getText()) : from + ": " + m.getText());
+    }
+    return String.join("\n", lines);
   }
 
   /** The small icon, drawn white on transparent (status bar icons are masks) at 48 px, as base64 of a PNG; or null. */
