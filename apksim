@@ -250,6 +250,7 @@ Common options (each is listed with its values in the README, "Devices and launc
   --skin NAME                   a stored device skin drawn around the screen, and its device (docs/skins.md)
   --activity PKG/.Act           start this activity instead of the launcher one
   --no-activity                 start the app with no activity: its process alone, as for a bind (docs/multi-app.md)
+  --launcher                    on a watch: leaving the app shows a watch face and a list of its apps (a phone: no effect)
   --peer OTHER.apk              another app on the device, known from the app's first line (repeatable)
   --appearance dark|light, --locale xx-YY, --timezone ZONE, --font-scale N
   --engine apksim|droidsim      droidsim: run the app with your own Android CLI's preview simulator instead, for an app
@@ -277,6 +278,7 @@ Common options (each is listed with its values in the README, "Devices and launc
   --header "NAME: VALUE", --netrc   HTTP headers or ~/.netrc credentials for URL launches (Artifactory, private releases)
   --skip-library NAME           the app's System.loadLibrary(NAME) throws UnsatisfiedLinkError (repeatable)
   --move-shared-data            macOS: load 4 KB-aligned libraries with data on a code page (experimental)
+  --plugin FILE.jar             load a trusted local service plugin (experimental, repeatable, cold launch)
   --experimental-gms-location   opt-in source-checkout GMS Fused Location pilot (getLastLocation(), getCurrentLocation(),
                                 requestLocationUpdates() with a listener or callback; #1011)
 
@@ -594,6 +596,7 @@ if [[ "${1:-}" == --stop-standbys ]]; then
 fi
 ORIG=("$@")
 EXTRA=()
+PLUGIN_COUNT=0
 STANDBY_SOCK=""
 if [[ "${1:-}" == --standby ]]; then
   STANDBY_SOCK="$2"; shift 2
@@ -636,7 +639,7 @@ if [[ -z "${SERVE:-}" && -z "$STANDBY_SOCK" && $# -ge 1 ]]; then
       [[ "$CL" == --engine* && "$CF" == "$CONF_DIR/defaults.conf" ]] && {
         echo "$CF: $CL: not allowed in the defaults (save it under a name: apksim config set NAME $CL)" >&2; exit 2; }
       case "$CL" in
-        --config*|--no-defaults*) echo "$CF: $CL: not allowed in a saved file" >&2; exit 2 ;;
+        --config*|--no-defaults*|--plugin*) echo "$CF: $CL: not allowed in a saved file" >&2; exit 2 ;;
         --*[[:space:]]*) CONF_ARGS+=("${CL%%[[:space:]]*}"); CV="${CL#*[[:space:]]}"; CONF_ARGS+=("${CV#"${CV%%[![:space:]]*}"}") ;;
         --*) CONF_ARGS+=("$CL") ;;
         *) echo "$CF: expected --option [value], got: $CL" >&2; exit 2 ;;
@@ -668,6 +671,8 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     # The app's process with no activity, as a device starts one for a bind, a content provider or a broadcast: what
     # an app with no launcher activity (services alone) runs as. It stays until it is told to quit (AppInfo, Host).
     --no-activity) EXTRA+=("-Dapksim.noActivity=true"); NO_ACTIVITY=1; shift ;;
+    # A watch's own screens, its face and the list of apps, where `home` and Back lead (WearHome).
+    --launcher) EXTRA+=("-Dapksim.wearHome=true"); shift ;;
     # Another app of the device this one is on (repeatable): in its PackageManager, as its <queries> allow, before
     # Application.onCreate, where `system peer` reaches it only once it runs (SystemLink, InstallState). An absolute
     # path, since a warm launch's process started elsewhere.
@@ -852,6 +857,13 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     --location)
       [[ "$2" =~ ^-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?$ ]] || { echo "--location takes LAT,LNG (51.5007,-0.1246)" >&2; exit 2; }
       EXTRA+=("-Dapksim.location=${2/,/ }"); shift 2 ;;
+    --plugin)
+      [[ -z "${APKSIM_BEAM_SANDBOX:-}" ]] || { echo "--plugin is for local launches only" >&2; exit 2; }
+      [[ -f "$2" && -r "$2" ]] || { echo "--plugin: cannot read $2" >&2; exit 2; }
+      # A separate property per file keeps spaces and path separators literal. Not on the warm hand-off list.
+      PLUGIN_FILE="$2"; [[ "$PLUGIN_FILE" == /* ]] || PLUGIN_FILE="$PWD/$PLUGIN_FILE"
+      EXTRA+=("-Dapksim.plugin.$PLUGIN_COUNT=$PLUGIN_FILE")
+      PLUGIN_COUNT=$((PLUGIN_COUNT + 1)); APK_AOT_OFF=1; shift 2 ;;
     # Opt-in GMS Fused Location pilot (issue #1011): outside work/apksim.jar, cold-only, never loaded into standbys.
     --experimental-gms-location)
       EXP_JAR="$ROOT/work/experimental/gms-location.jar"
@@ -1241,7 +1253,7 @@ if [[ -n "$STANDBY_ON" && -x "$CLIENT" && -z "${APKSIM_NOCACHE:-}" && -z "${APKS
   [[ "${APKSIM_DEVICE_PATHS:-1}" == 0 ]] && { WARM_OK=""; COLD_OPT="APKSIM_DEVICE_PATHS=0"; }
   for e in "${EXTRA[@]+"${EXTRA[@]}"}"; do
     case "$e" in
-      -Dapksim.activity=*|-Dapksim.noActivity=*|-Dapksim.peer.*|-Dapksim.screenshot=*|-Dapksim.exitAfterFirstFrame=*|-Dapksim.control=*|-Dapksim.controlBind=*|-Dapksim.controlTokenFile=*|-Dapksim.adb=*|-Dapksim.adbServerPort=*|-Dapksim.consoleTokenFile=*|-Dapksim.avdName=*|-Dapksim.avdPath=*|-Dapksim.avdWipe=*) ;;
+      -Dapksim.activity=*|-Dapksim.noActivity=*|-Dapksim.wearHome=*|-Dapksim.peer.*|-Dapksim.screenshot=*|-Dapksim.exitAfterFirstFrame=*|-Dapksim.control=*|-Dapksim.controlBind=*|-Dapksim.controlTokenFile=*|-Dapksim.adb=*|-Dapksim.adbServerPort=*|-Dapksim.consoleTokenFile=*|-Dapksim.avdName=*|-Dapksim.avdPath=*|-Dapksim.avdWipe=*) ;;
       -Dapksim.device=*|-Dapksim.fold=*|-Dapksim.deviceKind=*|-Dapksim.skinShape=*|-Dapksim.skin=*|-Dapksim.skinsDir=*|-Dapksim.skinsShared=*|-Dapksim.appearance=*|-Dapksim.locale=*|-Dapksim.timezone=*|-Dapksim.fontScale=*|-Dapksim.permissions=*|-Dapksim.clock=*) ;;
       -Dapksim.serial=*|-Dapksim.features=*|-Dapksim.skipLibraries=*|-Dapksim.moveSharedData=*|-Dapksim.aaudio=*|-Dapksim.gles.dir=*|-Dapksim.gles.sdk=*|-Dapksim.gles.installed=*|-Dapksim.nativeFallthrough=*|-Dapksim.build.*|-Dapksim.bluetooth=*|-Dapksim.wifi=*|-Dapksim.cellular=*|-Dapksim.wifiSignal=*|-Dapksim.sensors=*|-Dapksim.location=*|-Dapksim.sysfs.*|-Dapksim.ble.*|-Dapksim.health.*|-Dapksim.camera=*|-Dapksim.cameraSizes=*|-Dapksim.mic=*|-Dapksim.setting.*) ;;
       # Seeds and broadcasts travel twice in the hand-off's argv (macOS limits it): large ones launch cold.
@@ -1461,6 +1473,97 @@ if [[ "$OS" == Darwin && -z "${NO_SANDBOX:-}" && ( -n "${APKSIM_BEAM_SANDBOX:-}"
     PROFILE="$PROFILE
 (allow file-read* (literal \"$CONTROL_TOKEN_FILE\"))"
   fi
+  # The trust store a --jvm -Djavax.net.ssl.trustStore names (a debugging proxy's CA, often kept in ~/.config): the JDK
+  # opens it from inside this sandbox, and a refusal makes it silently use its own certificates. Only that one file, the
+  # last such option (the JDK's own rule); NONE, a folder and a missing file add nothing, and a path with " or \ is
+  # refused. trust_real walks it one link at a time to the real file. The JVM gets that real path, which grants nothing
+  # by itself; the read rule for it is added only when no link on the way is one the app could have changed. Not in a
+  # beamed app's profile below, which gets none of this.
+  TS_OPT=""; TS_IDX=-1; TS_K=0
+  for TS_ARG in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+    case "$TS_ARG" in -Djavax.net.ssl.trustStore=*) TS_OPT="${TS_ARG#-Djavax.net.ssl.trustStore=}"; TS_IDX=$TS_K ;; esac
+    TS_K=$((TS_K + 1))
+  done
+  TS_REAL=""; TS_RULE=0
+  # ts_writable PATH: 0 when PATH, or a folder above it, is one the profile lets the app write (TS_WRITABLE, set below).
+  # By identity (-ef): a case-insensitive disk has one folder under several texts. Text too, for what does not exist yet.
+  ts_writable() {
+    local p="$1" i
+    while :; do
+      for ((i = 0; i < ${#TS_WRITABLE[@]}; i++)); do
+        case "$p/" in "${TS_WRITABLE[i]}"/*) return 0 ;; esac
+        [[ "$p" -ef "${TS_WRITABLE[i]}" ]] && return 0
+      done
+      [[ "$p" != / ]] || return 1
+      p="${p%/*}"; [[ -n "$p" ]] || p=/
+    done
+  }
+  # trust_real PATH: sets TS_REAL (the file's real path) and TS_RULE (1 when a read rule may be added); returns 1 when
+  # PATH is no readable regular file. d is the real folder reached so far (it holds no link) and rest the components
+  # still to walk; a link's target goes in front of rest, and an absolute target starts again at /. A link is untrusted
+  # when the app could have changed it: it lies in a folder the app may write, or outside the home folder under a folder
+  # other than / (system links such as /var sit in /, which no user can write).
+  trust_real() {
+    local p="$1" d="/" rest c q l n=0 untrusted=0
+    [[ "$p" == /* ]] || p="$PWD/$p"
+    case "$p" in "$HOME"/*) p="$RH/${p#"$HOME"/}" ;; esac
+    rest="${p#/}"
+    while [[ -n "$rest" ]]; do
+      case "$rest" in */*) c="${rest%%/*}"; rest="${rest#*/}" ;; *) c="$rest"; rest="" ;; esac
+      case "$c" in ""|.) continue ;; esac
+      if [[ "$c" == .. ]]; then
+        [[ -d "$d" ]] || return 1
+        d="${d%/*}"; [[ -n "$d" ]] || d=/
+        continue
+      fi
+      if [[ "$d" == / ]]; then q="/$c"; else q="$d/$c"; fi
+      if [[ -L "$q" ]]; then
+        l="$(readlink "$q")" || return 1
+        n=$((n + 1)); ((n <= 40)) || return 1
+        ts_writable "$q" && untrusted=1
+        case "$q" in "$RH"/*) ;; *) [[ "$d" == / ]] || untrusted=1 ;; esac
+        case "$l" in "$HOME"/*) l="$RH/${l#"$HOME"/}" ;; esac
+        if [[ "$l" == /* ]]; then d=/; rest="${l#/}${rest:+/$rest}"; else rest="$l${rest:+/$rest}"; fi
+      else
+        d="$q"
+      fi
+    done
+    [[ -f "$d" && -r "$d" ]] || return 1
+    TS_REAL="$d"; TS_RULE=0
+    if [[ "$untrusted" == 0 && "$d" == "$RH"/* ]] && ! ts_writable "$d"; then TS_RULE=1; fi
+    return 0
+  }
+  if [[ -n "$TS_OPT" && "$TS_OPT" != NONE && -z "${APKSIM_BEAM_SANDBOX:-}" ]]; then
+    # The folders the profile lets the app write: STATE, a checkout's work/, and the options' own folders and files.
+    RST="$(mkdir -p "$STATE" && cd "$STATE" && pwd -P)"
+    TS_WRITABLE=("$RST" "$RR/work")
+    # A file's own name and its temporary names (.apksim-tmp, and .secrets for a fetch) are written too.
+    for TS_W in "${BUNDLES:-}" "${COVERAGE_DIR:-}" "${RECORD_DIR:-}" "${REPLAY_OUT:-}" "${TEST_OUTPUTS:-}" \
+        "${NET_RECORD_FILE:-}" "${NET_RECORD_FILE:+$NET_RECORD_FILE.apksim-tmp}" \
+        "${TRACE_FILE:-}" "${TRACE_FILE:+$TRACE_FILE.apksim-tmp}" \
+        "${PROFILE_FILE:-}" "${PROFILE_FILE:+$PROFILE_FILE.apksim-tmp}" \
+        "${PROFILE_STARTUP_FILE:-}" "${PROFILE_STARTUP_FILE:+$PROFILE_STARTUP_FILE.apksim-tmp}" \
+        "${NET_FETCH_FILE:-}" "${NET_FETCH_FILE:+$NET_FETCH_FILE.apksim-tmp}" \
+        "${NET_FETCH_FILE:+$NET_FETCH_FILE.secrets}" "${NET_FETCH_FILE:+$NET_FETCH_FILE.secrets.apksim-tmp}"; do
+      if [[ -n "$TS_W" ]]; then TS_WRITABLE+=("$TS_W"); fi
+    done
+    if [[ "$TS_OPT" == *[\"\\]* ]]; then
+      echo "[apksim] trust store $TS_OPT has a quote or backslash: no read rule for it (if the file is in a folder the sandbox denies, the JVM uses its own certificates)" >&2
+    elif ! trust_real "$TS_OPT"; then
+      echo "[apksim] trust store $TS_OPT is not a readable file: the JVM uses its own certificates" >&2
+    elif [[ "$TS_REAL" == *[\"\\]* ]]; then
+      echo "[apksim] trust store $TS_OPT resolves to a path with a quote or backslash: no read rule for it (if the file is in a folder the sandbox denies, the JVM uses its own certificates)" >&2
+    else
+      # The JVM opens the path it is given, which a link in a denied folder would not let it read: give it the real one.
+      EXTRA[TS_IDX]="-Djavax.net.ssl.trustStore=$TS_REAL"
+      if [[ "$TS_RULE" == 1 ]]; then
+        PROFILE="$PROFILE
+(allow file-read* (literal \"$TS_REAL\"))"
+      elif [[ "$TS_REAL" == "$RH"/* ]]; then
+        echo "[apksim] trust store $TS_OPT gets no read rule (a link on its way could be changed by the app, or it lies in a folder the app may write): if it is in a folder the sandbox denies, the JVM uses its own certificates" >&2
+      fi
+    fi
+  fi
   if [[ -n "${NO_NET:-}" ]]; then
     PROFILE="$PROFILE
 (deny network-outbound (remote ip))
@@ -1638,8 +1741,8 @@ elif [[ "$AOT_ROOT" == "$ROOT" ]]; then
         -Dapksim.prepare=true) FILL=1 ;;
         -Dapksim.testWorker=true) WORKER=1 ;;
         -Dapksim.instrument.log=true) LISTING=1 ;;
-        # Three states: without the option native code's own EGL has a GLES library and Java's a stand-in, `off` leaves
-        # neither one. In a test run it is on without the option (Gl.load).
+        # Without the option Java chooses real EGL in a test or after a native GL import (Gl.load).
+        # Explicit on also covers Java-first apps. Explicit off disables both paths.
         -Dapksim.gles=*) CDS_GLES="${e#*=}"; [[ -z "${TEST_RUN:-}" || "$CDS_GLES" != true ]] || CDS_GLES="" ;;
         -Dapksim.moveSharedData=true) CDS_MOVE=1 ;;
       esac

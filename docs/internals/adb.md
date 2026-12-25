@@ -27,7 +27,7 @@ the home or lock screen it is a window of the launcher's or the system's package
 `adb shell am start -a android.intent.action.VIEW -d apksim://composeapp/trips` (= `open URL`; with `-p PKG`, `-c` or extras `AdbShell.start` resolves the intent as given, so `-c android.intent.category.BROWSABLE` finds only BROWSABLE filters. `resolveActivity(intent, 0)` there also takes a filter without DEFAULT, which a device refuses. A package or component as the last argument brings MAIN and LAUNCHER only when no `-a` names an action, as on a device: `am start -a VIEW -d URI PKG` is a link), `am start [-W] -n
 PKG/.Act` (the activity on top is brought to the front, not stacked, and so is a task that was started with the same intent, host.md; both print the "brought to the front" warning, where a device whose app is in front already words it "intent has been delivered to currently running top-most instance"; `-W` returns once the launched activity is resumed and has drawn two frames, 3 s at most, as a device's waits
 for its first frame; a redirecting activity makes it wait the full 3 s), `am broadcast|startservice`, `monkey -p
-PKG 1`, `pm list packages|features|instrumentation`, `pm path|grant|revoke`, `wm size|density`, `settings get|put
+PKG 1`, `pm list packages|features|instrumentation`, `pm path|grant|revoke`, `pm set-app-links|get-app-links` and siblings (below), `wm size|density`, `settings get|put
 global|system|secure` (`animator_duration_scale` = `animscale`, `font_scale` = `fontscale`, global `bluetooth_on` =
 `bluetooth`), `svc wifi|data enable|disable`, `cmd wifi set-wifi-enabled enabled|disabled` and `cmd phone data enable|disable` (= `network wifi|cellular`), `svc bluetooth enable|disable` and `cmd bluetooth_manager enable|disable|wait-for-state:STATE_X` (=
 `bluetooth`), `dumpsys bluetooth_manager` (enabled, state, address, name), `cmd uimode night yes|no`, `getprop`
@@ -48,6 +48,13 @@ JobInfo constraints and latency, and `Active jobs:` (those `jobs` shows as runni
 and the extras (`android.title=String (...)`). `bluetooth_manager` is unchanged; `dumpsys -l` lists these.
 Not done: the dumps' device-wide sections, `dumpsys meminfo|battery|display|...`, and an `activity` subcommand other
 than `activities` and `top`. `scripts/adb-check.py` checks the deep links above, the activity, window, package and notification formats, and the alarm and job entries after the Settings tab's Background button.
+App Links (issue 1310, `AppLinks`): `pm set-app-links`, `get-app-links`, `set-app-links-user-selection`,
+`set-app-links-allowed` and `reset-app-links`, with the arguments, output and errors of AOSP's DomainVerificationShell
+and DomainVerificationDebug. State is per package and host, only for hosts the manifest declares, and
+`DomainVerificationManager.getDomainVerificationUserState` answers from it. It lasts as long as the process, across
+tests too, and is not kept across a relaunch. It does not change which app a link opens in. Errors print as on a device;
+their exit status reaches only a client that asks for `shell,v2`. Not done: `verify-app-links` and
+`get-app-link-owners` (nothing verifies here), and the looser host picking for apps that target below 31.
 `adb logcat` reads `AdbLog`: ShadowLog.stream is replaced by a
 tee that timestamps lines into a 20k-line ring and still passes them on (`logcat on` keeps working; a watcher puts the
 tee back when the stream is reassigned); supports `-d -c -t N|TIME -T N|TIME -s -e`, `TAG:LEVEL` and `*:S`.
@@ -108,9 +115,17 @@ has sent some. 128 KB and 256 KB still lost the count, once and 24 times in some
 `adb-check.py` against an instance on a Mac, the only check that sees it: CI runs it on Linux, where the count is kept), and UiAutomation in a running instance reads the windows as in test runs and
 injects through the Host's input queue (`touch down|move|up X Y`, `key NAME`) without moving the clock: by
 `injectInputEvent`'s public overload and by the hidden one of three arguments (API 31), with a modifier told by either of
-its bits, and Num Lock and Caps Lock. An event that cannot be delivered (a second finger, hover, scroll, a mouse button, a code without a name) answers
-false and is logged once a reason. A second finger is not sent as `touch second-down` (#1108): that contact stays where it
-went down while an injected pinch moves both, so the app would get another gesture and the tool a true. A key that types is
+its bits, and Num Lock and Caps Lock. An event that cannot be delivered (hover, scroll, a mouse button, a code without a name) answers
+false and is logged once a reason. Several fingers go as `touch second-down|second-up` and one `touch move` with all of them, so
+the app gets an event per injected one, with its pointers in order of id. The Host's first contact cannot lift alone, so a
+first finger that lifts before the others (`UiObject2.pinchOpen` and `pinchClose`, whose gestures end together) is held where
+it lifted until the last other one lifts: the app gets that one's POINTER_UP, then the first one's UP, where a device would
+tell them in the order they were injected, and until then the pointer count still includes the first one. A held touch is
+cancelled by an injected ACTION_CANCEL, by a new ACTION_DOWN, when the instrumentation ends, and when a further finger takes
+the first one's pointer id (which answers false). A tool that does none of these and leaves the others down leaves the held
+one down with them. Test runs (`--instrument`) do not come this way: they give the events to the window as injected.
+`adb-check.py` reads what the app received (`apksim://touches`), also of UiObject2's two pinches, which the `uiserver` module
+makes. A key that types is
 logged by its length (control-commands.md). Nodes are read one at a time whatever prefetching the tool asks for: a window's
 direct connection (`DirectAccessibilityConnection`) never passes the prefetching flags on. With FLAG_PREFETCH_UNINTERRUPTIBLE the
 client then looked for the node in a list that nothing had filled, and every child was null: `ShadowSimInteractionClient` leaves
@@ -389,6 +404,18 @@ switches to an input method of its own with `ime`, which `AdbShell` does not hav
 (`apksim maestro --client DIR/lib/maestro-client.jar`, that version's `maestro` first on PATH).
 Check with `./apksim maestro testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk scripts/maestro-lifecycle.yaml`:
 rename a SQLite row, stop and launch (new PID, rename kept), clear and launch (original name again).
+
+**Screenshots:** `takeScreenshot` is a gRPC call that the driver answers on its own thread with
+`UiAutomation.takeScreenshot`. Robolectric's shadow reads the started activities through the activity monitor, which
+refuses to be asked off the main thread ("Querying activity state off main thread is not allowed"), and its
+`runOnMainSyncNoIdle` leaves the caller's thread only in the looper mode of an instrumentation test run, which apksim
+does not use. `ShadowSimUiAutomation.takeScreenshot` runs on the main thread and, in a running instance, returns the
+screen apksim shows (what `shot` and `adb screencap` read): Robolectric's own composition would draw the dialog of a
+stopped activity, which apksim hides, leave out the dim behind a dialog, and clear the dirty flag of a frame apksim
+still owed. A test run keeps Robolectric's. Check with `python3 scripts/maestro-screenshot-check.py APK`: it runs
+`scripts/maestro-screenshot.yaml` (Home, Settings and an open dialog, 822x1782) and compares the dialog's PNG with
+`screencap`.
+
 A grant made through an in-app dialog is not recorded by this path. The temporary listeners are loopback-only
 and unauthenticated, like the worker's adb port. This local check needs Maestro 2.2.0. `maestro-text.yaml` and `maestro-lifecycle.yaml` also passed with
 2.13.0 on a Mac, as did typing into a React Native `TextInput` (an open-source app) with both; no other version was run. The proxy handles the services this client uses, not arbitrary adb clients.

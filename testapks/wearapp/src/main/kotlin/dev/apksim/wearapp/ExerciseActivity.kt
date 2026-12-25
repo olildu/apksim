@@ -45,6 +45,11 @@ class ExerciseActivity : Activity() {
       show("state", "${update.exerciseStateInfo.state} ${update.exerciseStateInfo.endReason}")
       show("steps", "$steps of ${m.getData(DataType.STEPS_TOTAL)?.total}")
       show("walked", "%.0f m, %.0f kcal".format(m.getData(DataType.DISTANCE_TOTAL)?.total, m.getData(DataType.CALORIES_TOTAL)?.total))
+      show("climbed", "%.0f m, %.0f down, %.0f floors".format(m.getData(DataType.ELEVATION_GAIN_TOTAL)?.total,
+        m.getData(DataType.ELEVATION_LOSS_TOTAL)?.total, m.getData(DataType.FLOORS_TOTAL)?.total))
+      show("fast", listOf(m.getData(DataType.SPEED).lastOrNull()?.value, m.getData(DataType.PACE).lastOrNull()?.value,
+        m.getData(DataType.STEPS_PER_MINUTE).lastOrNull()?.value, m.getData(DataType.ABSOLUTE_ELEVATION).lastOrNull()?.value,
+        m.getData(DataType.SPEED_STATS)?.max).joinToString())
       m.getData(DataType.HEART_RATE_BPM_STATS)?.let { show("bpm", "%.0f to %.0f".format(it.min, it.max)) }
       m.getData(DataType.LOCATION).lastOrNull()?.let { show("at", "%.4f %.4f".format(it.value.latitude, it.value.longitude)) }
       for (g in update.latestAchievedGoals) reached += "${g.dataTypeCondition.dataType.name} ${g.dataTypeCondition.threshold}"
@@ -62,13 +67,14 @@ class ExerciseActivity : Activity() {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER
     }
-    for (name in listOf("can", "said", "state", "heart", "gps", "steps", "walked", "bpm", "at", "lap", "reached")) {
+    for (name in listOf("can", "said", "state", "heart", "gps", "steps", "walked", "climbed", "fast", "bpm", "at", "lap", "reached")) {
       lines[name] = TextView(this).apply { textSize = 7f }.also(column::addView)
     }
     column.addView(row("Prepare" to {
       client.prepareExerciseAsync(WarmUpConfig(ExerciseType.WALKING, setOf(DataType.HEART_RATE_BPM, DataType.LOCATION)))
     }, "Start" to { client.startExerciseAsync(walk) }, "End" to client::endExerciseAsync))
     column.addView(row("Pause" to client::pauseExerciseAsync, "Resume" to client::resumeExerciseAsync, "Lap" to client::markLapAsync,
+      "Auto" to { client.overrideAutoPauseAndResumeForActiveExerciseAsync(true) },
       "Goal" to { client.addGoalToActiveExerciseAsync(ExerciseGoal.createOneTimeGoal(over(DataType.CALORIES_TOTAL, 50.0))) }))
     setContentView(column)
 
@@ -77,7 +83,8 @@ class ExerciseActivity : Activity() {
     capabilities.addListener({
       show("can", runCatching {
         val walking = capabilities.get().getExerciseTypeCapabilities(ExerciseType.WALKING)
-        "${walking.supportedDataTypes.size} types, goals ${walking.supportedGoals.size}"
+        "${walking.supportedDataTypes.size} types, goals ${walking.supportedGoals.size}, " +
+          "exercises ${capabilities.get().supportedExerciseTypes.size}"
       }.getOrElse(::describe))
     }, mainExecutor)
   }
@@ -85,7 +92,8 @@ class ExerciseActivity : Activity() {
   private val walk = ExerciseConfig(
     ExerciseType.WALKING,
     setOf(DataType.HEART_RATE_BPM, DataType.HEART_RATE_BPM_STATS, DataType.LOCATION, DataType.STEPS, DataType.STEPS_TOTAL,
-      DataType.DISTANCE_TOTAL, DataType.CALORIES_TOTAL),
+      DataType.DISTANCE_TOTAL, DataType.CALORIES_TOTAL, DataType.FLOORS_TOTAL, DataType.ELEVATION_GAIN_TOTAL,
+      DataType.ELEVATION_LOSS_TOTAL, DataType.SPEED, DataType.SPEED_STATS, DataType.PACE, DataType.STEPS_PER_MINUTE, DataType.ABSOLUTE_ELEVATION),
     isAutoPauseAndResumeEnabled = false,
     isGpsEnabled = true,
     exerciseGoals = listOf(

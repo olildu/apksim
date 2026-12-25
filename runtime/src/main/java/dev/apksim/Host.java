@@ -3,6 +3,7 @@ package dev.apksim;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Application;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -110,9 +111,8 @@ public class Host {
   private long windowStart = System.nanoTime();
   private long windowPresented;
   private View touchTarget;
-  private float primaryX;
-  private float primaryY;
-  private SimWindow.Event secondContact;
+  /** The fingers of the touch going on, by pointer id, and where each is. The first finger is 0. */
+  private final java.util.TreeMap<Integer, float[]> fingers = new java.util.TreeMap<>();
   private int touchDx;
   private int touchDy;
   /** Under a frame-rate cap (< 120 Hz), let the first couple of reaction frames after input/restart run at 120 Hz. */
@@ -239,8 +239,7 @@ public class Host {
 
     // Installed after `am force-stop` (Updates.stopAsked): the app is there and not running, until something starts it.
     // An app restarting itself later in such a build, one without a launcher activity, comes back the same way.
-    boolean background = AppInfo.noActivity() || Restarts.stopped()
-        || Restarts.updateId() != null && System.getProperty("apksim.startActivity") == null;
+    boolean background = startsWithoutActivity();
     // apksim replay BUNDLE (docs/replay.md): the checkpoint's stack instead of the start activity.
     Replay replay = Replay.load();
     if (replay != null) cursor = true;
@@ -336,14 +335,15 @@ public class Host {
             if (e.type() == SimWindow.COMMAND) {
               menuCommand((int) e.x());
             } else if (e.type() == SimWindow.RESIZE) {
-              FlightRecorder.input(e, SystemClock.uptimeMillis());
+              FlightRecorder.input(e);
               controls.windowResized((int) e.x(), (int) e.y(), e.value() != 0);
             } else if (e.type() == SimWindow.BACK && controls.backClosesKeyboard()) {
               // Back put the software keyboard away; the app does not see it, but its IME insets change, so a replay
               // presses it too.
-              FlightRecorder.input(e, SystemClock.uptimeMillis());
+              FlightRecorder.input(e);
             } else if (!controls.hidden()) {
-              closed = swipe == null ? dispatch(e) : dispatch(e, swipe.at, swipe.missed);
+              closed = replayed != null ? dispatch(e, replay.at(), replay.history()) : swipe != null ? dispatch(e, swipe.at, swipe.missed)
+                  : scripted ? dispatch(e) : dispatch(e, windowAt, windowMissed);
               if (swipe != null && swipe.arrived && drag == swipe && !closed) {
                 SimWindow.Event up = nextInput(start, lastInput);
                 if (cursorOn()) SimWindow.cursor(up);
@@ -367,6 +367,7 @@ public class Host {
           System.err.println("[apksim] " + late.cmd.args[0] + ": the input queued before it was not done after " + AFTER_INPUT_NANOS / 1_000_000_000L + " s, not waiting longer");
           answer(late.cmd);
         }
+        if (LazySystemServices.isLoaded("alarm")) TimeZones.ShadowSimAlarmManager.fireWallClockAlarms();
         Control.Pending cmd;
         while ((cmd = heldQuery != null ? heldQuery : Control.QUEUE.poll()) != null) {
           // A query of a screen that builds its accessibility tree only once asked (Flutter's) waits for it, and what came after with it.
@@ -504,15 +505,20 @@ public class Host {
           background = false;
           emptySince = 0;
         }
-        if (stack.isEmpty()) {
+        if (stack.isEmpty() && (controls.hidden() || !controls.away())) {
           if (nativeVsync) NativeVsync.callbacks(vsyncNanos(displayVsync, last));
           if (events != null) events.sample(null, List.of());
           if (Inspect.wanted()) Inspect.serve(rootViews(), false, false, 0, w, h, null);  // answered, with no windows
           // The last activity finished. A device's process lingers, and a hand-off that finished first may start the
           // next activity from a posted message or a coroutine: the app runs on for a moment before apksim ends.
           if (emptySince == 0) emptySince = System.nanoTime();
+          boolean lingered = System.nanoTime() - emptySince >= Exits.LINGER_MS * 1_000_000L;
+          if ((background || lingered) && !controls.away() && DeviceControls.launcher()) {
+            controls.showWearHome();  // a watch's process stays, behind the watch face
+            continue;
+          }
           if (!background) {
-            if (System.nanoTime() - emptySince >= Exits.LINGER_MS * 1_000_000L) break;
+            if (lingered && !DeviceControls.launcher()) break;
             pace(last, false);
             continue;
           }
@@ -530,7 +536,7 @@ public class Host {
             waitTree = null;
           }
           if (waitUntil != null && waitUntil.check(List.of(), frames, controls.hidden())) waitUntil = null;
-          boolean nothing = drag == null && pendingScript.isEmpty() && Control.QUEUE.isEmpty() && heldQuery == null && !Inspect.wanted()
+          boolean nothing = drag == null && pendingScript.isEmpty() && !SimWindow.holdsEvent() && Control.QUEUE.isEmpty() && heldQuery == null && !Inspect.wanted()
               && System.nanoTime() - lastInput > IDLE_AFTER_INPUT_NANOS;
           memory.tick(nothing, false, hw);
           pace(last, idleSleep && nothing);
@@ -587,9 +593,9 @@ public class Host {
         // the rest of the frame interval for it (Inspect).
         if (Inspect.wanted()) {
           Inspect.serve(roots, frames != framesAtTurnStart, !firstFrame && vsyncWanted(),
-              System.nanoTime() - looperStart, w, h, stack.peek().get().getClass().getName());
+              System.nanoTime() - looperStart, w, h, stack.isEmpty() ? null : stack.peek().get().getClass().getName());
         }
-        if (events != null) events.sample(stack.peek().get(), roots);
+        if (events != null) events.sample(stack.isEmpty() ? null : stack.peek().get(), roots);
         if (settle != null) settle.roots = roots;
         if (settle != null && settle.check(firstFrame ? "no first frame yet" : busy(looper, roots),
             !firstFrame && pendingScript.isEmpty() && drag == null,
@@ -600,7 +606,7 @@ public class Host {
         if (waitUntil != null && waitUntil.check(roots, frames, controls.hidden())) waitUntil = null;
         // Nothing to do until a message is due or something arrives: sleep (idleWait) rather than poll every 2 ms.
         boolean still = !firstFrame && settle == null && waitTree == null && drag == null && pendingScript.isEmpty()
-            && System.nanoTime() - lastInput > IDLE_AFTER_INPUT_NANOS && Control.QUEUE.isEmpty() && heldQuery == null && !Inspect.wanted()
+            && !SimWindow.holdsEvent() && System.nanoTime() - lastInput > IDLE_AFTER_INPUT_NANOS && Control.QUEUE.isEmpty() && heldQuery == null && !Inspect.wanted()
             && (controls.hidden() || !needsFrame(roots));
         // A replay's journal has its next event due at a time of its own, which idleWait does not know: no idle sleep
         // until it is done (a sleep of up to IDLE_SLEEP_MAX_MS would delay events recorded closer together than that).
@@ -882,7 +888,9 @@ public class Host {
     }
     if (!looper.isIdle()) return "the main looper has messages due";
     String due = dueMessage(SystemClock.uptimeMillis() + settle.horizonMs);
-    return due == null ? null : "a message is due: " + due;
+    if (due != null) return "a message is due: " + due;
+    return LazySystemServices.isLoaded("alarm") && TimeZones.ShadowSimAlarmManager.wallClockAlarmWithin(settle.horizonMs)
+        ? "an alarm is due" : null;
   }
 
   /**
@@ -991,7 +999,7 @@ public class Host {
       if (intent == null) return Answers.failed("error: no activity in " + pkg + " handles " + url);
     }
     String name = intent.getComponent().getClassName();
-    if (controls.hidden()) controls.show();
+    if (controls.away()) controls.show();
     while (nextStart() != null) {
       // Starts not yet acted on belong to the activities being dropped.
     }
@@ -1440,15 +1448,14 @@ public class Host {
   /** How long, on the app's clock, a `drag` stays still at its end before lifting, so it does not fling. */
   private static final long HOLD_MS = 120;
   /**
-   * And at least this many moves at the end point: Robolectric's VelocityTracker (ShadowVelocityTracker) takes its
-   * velocity from its last 20 samples within 200 ms, not a device's 100 ms, so a 120 ms hold of 15-16 moves (one per
-   * loop turn) still had a few moving ones in its window and the list flung by a different amount each time (a crawl's
-   * same path landed up to 54 px apart). Once more than 20 samples at one point are in, its velocity is 0, as a
-   * device's would be after 120 ms still.
+   * And at least this many moves at the end point. Robolectric's VelocityTracker, which apksim had, took its velocity
+   * from its last 20 samples within 200 ms, so a 120 ms hold of 15-16 moves (one per loop turn) still had a few moving
+   * ones in its window and the list flung by a different amount each time (a crawl's same path landed up to 54 px
+   * apart). ShadowSimVelocityTracker looks back 100 ms, as a device's, and no longer needs it.
    */
   private static final int HOLD_MOVES = 24;
   /**
-   * Or this long still, whichever comes first: past the tracker's 200 ms, its window holds no moving sample either. On
+   * Or this long still, whichever comes first: past those 200 ms its window held no moving sample either. On
    * the app's clock, which the samples carry: it drops the rest of a turn over {@link #MAX_CATCH_UP_MS}, so 250 ms of
    * real time could be 50 ms of the tracker's.
    */
@@ -1559,7 +1566,7 @@ public class Host {
   }
 
   /** A touch event and the app time (SystemClock.uptimeMillis) it was due. */
-  private record Due(SimWindow.Event event, long at) {}
+  record Due(SimWindow.Event event, long at) {}
 
   private void fastDrag(float x1, float y1, float x2, float y2, long ms) {
     if (controls.hidden()) return;
@@ -1594,6 +1601,8 @@ public class Host {
 
   /** The next input to dispatch: a timed drag's, else scripted input, else the window's. */
   private SimWindow.Event nextInput(long now, long lastInput) {
+    windowAt = SystemClock.uptimeMillis();
+    windowMissed.clear();
     if (drag != null) {
       SimWindow.Event e = drag.next(now);
       if (e != null && e.type() == SimWindow.UP) drag = null;
@@ -1603,7 +1612,9 @@ public class Host {
       SimWindow.Event e = SimWindow.poll();
       if (e == null || e.type() != SimWindow.CHAR) {
         committingRun = null;
-        return e == null || windowTakes(e, now) ? e : null;
+        if (e == null || !windowTakes(e, now)) return null;
+        windowAt = windowTime(e);
+        return mergeQueued(e, true);
       }
       pendingScript.add(e);  // typed or pasted (Cmd+V) in the window: it waits for the key before it as a script's does, below
     }
@@ -1627,7 +1638,7 @@ public class Host {
       return null;
     }
     if (!windowTakes(e, now)) return null;
-    e = mergeQueued(e);
+    e = mergeQueued(e, false);
     if (e == null || e.type() != DRAG) return e;
     drag = drags.poll();
     return drag.down(now);
@@ -1688,26 +1699,39 @@ public class Host {
   /**
    * `stats` inputMerged: queued moves and wheel events that went out as part of a later one.
    *
-   * As a device's input dispatcher batches touch input: a MOVE followed in the script queue by more MOVEs is
-   * dispatched as the newest of them, and WHEELs at one point as one with their amounts summed. DOWN, UP and
-   * everything else stay in order and are never merged, so a page sending one move per animation frame stays at most
-   * a frame behind its pointer and its UP is not stuck behind a backlog (issue 450).
+   * As a device's input dispatcher batches touch input: a MOVE followed in its queue (the script's or the window's) by
+   * more MOVEs is dispatched as the newest of them, and WHEELs at one point as one with their amounts summed. DOWN, UP
+   * and everything else stay in order and are never merged, so a page sending one move per animation frame, or a mouse
+   * that reports faster than events go out, stays at most a frame behind its pointer and its UP is not stuck behind a
+   * backlog (issue 450). A window's two-finger moves are merged too; the script's are not: `pinch` queues all of its at
+   * once, to go out one by one. The window's merged moves go with the last as its history, each at the time it came
+   * ({@link WindowTimes}).
    */
   private long inputMerged;
 
-  private SimWindow.Event mergeQueued(SimWindow.Event e) {
-    if (e.type() == SimWindow.MOVE) {
-      for (SimWindow.Event n; (n = pendingScript.peek()) != null && n.type() == SimWindow.MOVE; ) {
+  private SimWindow.Event mergeQueued(SimWindow.Event e, boolean window) {
+    if (!window && (e.type() == SimWindow.MOVE || e.type() == SimWindow.SECOND_MOVE)) {
+      for (SimWindow.Event n; (n = pendingScript.peek()) != null && (n.type() == SimWindow.MOVE || n.type() == SimWindow.SECOND_MOVE); ) {
+        if (e.type() == SimWindow.SECOND_MOVE) dispatch(e);  // no event of its own: the MOVE after it has every finger
+        else inputMerged++;
         e = pendingScript.poll();
+      }
+    } else if (window && (e.type() == SimWindow.MOVE || e.type() == SimWindow.TOUCH2_MOVE)) {
+      int type = e.type();
+      for (SimWindow.Event n; (n = SimWindow.peek()) != null && n.type() == type; ) {
+        windowMissed.add(new Due(e, windowAt));
+        e = SimWindow.poll();
+        windowAt = windowTime(e);
         inputMerged++;
       }
+      windowTimes.thin(windowMissed, windowAt);
     } else if (e.type() == SimWindow.WHEEL) {
       float sum = e.value();
       boolean merged = false;
-      for (SimWindow.Event n; (n = pendingScript.peek()) != null && n.type() == SimWindow.WHEEL
+      for (SimWindow.Event n; (n = peekInput(window)) != null && n.type() == SimWindow.WHEEL
           && n.x() == e.x() && n.y() == e.y(); ) {
         sum += n.value();
-        pendingScript.poll();
+        pollInput(window);
         merged = true;
         inputMerged++;
       }
@@ -1715,6 +1739,30 @@ public class Host {
       if (merged) e = new SimWindow.Event(SimWindow.WHEEL, e.x(), e.y(), sum);
     }
     return e;
+  }
+
+  /** The app time of the window event about to go out, and the moves merged into it: its history. */
+  private long windowAt;
+  private final List<Due> windowMissed = new ArrayList<>();
+  private final WindowTimes windowTimes = new WindowTimes();
+
+  /** The app time of the event just polled from the window: a touch's by {@link WindowTimes}, anything else's is now. */
+  private long windowTime(SimWindow.Event e) {
+    long now = SystemClock.uptimeMillis();
+    return switch (e.type()) {
+      case SimWindow.DOWN, SimWindow.TOUCH2_DOWN -> windowTimes.down(now, System.nanoTime(), SimWindow.polledNanos());
+      case SimWindow.MOVE, SimWindow.TOUCH2_MOVE -> windowTimes.next(now, SimWindow.polledNanos(), false);
+      case SimWindow.UP, SimWindow.TOUCH2_UP -> windowTimes.next(now, SimWindow.polledNanos(), true);
+      default -> now;
+    };
+  }
+
+  private SimWindow.Event peekInput(boolean window) {
+    return window ? SimWindow.peek() : pendingScript.peek();
+  }
+
+  private SimWindow.Event pollInput(boolean window) {
+    return window ? SimWindow.poll() : pendingScript.poll();
   }
 
   /** Where the simulated clock and real time stood together when the loop started (`stats` reports the drift). */
@@ -1800,10 +1848,11 @@ public class Host {
     Intent started = intent.getComponent() == null
         ? new Intent(intent).setComponent(new ComponentName(System.getProperty("apksim.package"), name)) : intent;
     String className = AppInfo.activityClass(name);
+    boolean stopped = controls.leaveWearHome();
     Crashes.app(() -> {
       Class<? extends Activity> cls = Class.forName(className, true, Host.class.getClassLoader()).asSubclass(Activity.class);
       ActivityController<? extends Activity> top = stack.peek();
-      if (top != null) top.pause();
+      if (top != null && !stopped) top.pause();
       ActivityController<? extends Activity> c = AppTasks.start(intent, () -> Robolectric.buildActivity(cls, started));
       stack.push(c);
       Restarts.beforeCreate(className, started);
@@ -2058,6 +2107,7 @@ public class Host {
         ? new Intent(intent).setComponent(new ComponentName(app.getPackageName(), name)) : intent;
     ActivityController<? extends Activity> running = target;
     ActivityResults results = controls.results();
+    controls.leaveWearHome();
     Crashes.app(() -> {
       // Those above it go (the finishing ones too: they would be destroyed at this turn's end anyway).
       while (stack.peek() != running) {
@@ -2071,7 +2121,7 @@ public class Host {
       // As ActivityThread: a resumed one is paused around onNewIntent; a stopped one gets it before onRestart.
       if (running.get().isResumed()) running.pause();
       running.newIntent(delivered);
-      arrange(new ArrayList<>(stack), controls.hidden());
+      arrange(new ArrayList<>(stack), controls.away());
       return null;
     });
     return true;
@@ -2121,7 +2171,7 @@ public class Host {
       if (c == null) {
         android.content.pm.ResolveInfo r = app.getPackageManager().resolveActivity(next, 0);
         if (r != null && r.activityInfo != null) c = new ComponentName(r.activityInfo.packageName, r.activityInfo.name);
-        if (c == null || InstallState.isPicker(c)) {  // (nothing's, or the file panel's: last)
+        if (c == null || InstallState.isStandIn(c)) {  // (nothing's, or the file panel's or the browser's: last)
           ComponentName other = SystemLink.resolve(next);  // another app's, which this app's PackageManager may not show
           if (other != null) c = other;
         }
@@ -2180,7 +2230,7 @@ public class Host {
       destroyActivity(done);
       results.finished(done);  // its setResult, delivered before the requester resumes
       ActivityController<? extends Activity> below = stack.peek();
-      if (below != null) arrange(new ArrayList<>(stack), false);
+      if (below != null) arrange(new ArrayList<>(stack), controls.away());
     }
     // An activity below the top that finished (startActivity(next) then finish(), the usual hand-off) is destroyed
     // too, as the system server would. It stayed stopped instead, its window up and its ViewModels alive.
@@ -2196,10 +2246,42 @@ public class Host {
     }
     // What it covered may now show: under a see-through top, the one below it is paused and visible again (it
     // stayed stopped and hidden until the top finished).
-    if (removed) arrange(new ArrayList<>(stack), controls.hidden());
+    if (removed) arrange(new ArrayList<>(stack), controls.away());
   }
 
   // ---------------------------------------------------------------- input
+
+  private static boolean startsWithoutActivity() {
+    return AppInfo.noActivity() || Restarts.stopped()
+        || Restarts.updateId() != null && System.getProperty("apksim.startActivity") == null;
+  }
+
+  /**
+   * The state a device's activity manager has this process in: TOP in front (being started for an activity, too),
+   * TOP_SLEEPING behind the lock screen, CACHED_ACTIVITY behind the home screen and CACHED_EMPTY while it has no
+   * activity yet (--no-activity, after `am force-stop`). Any thread. Running services do not count (a foreground
+   * service's process is FOREGROUND_SERVICE on a device).
+   */
+  static int processState() {
+    String by = hiddenBy();
+    if (by != null) return by.equals("lock") ? ActivityManager.PROCESS_STATE_TOP_SLEEPING : ActivityManager.PROCESS_STATE_CACHED_ACTIVITY;
+    Host h = current;
+    return (h == null || h.stack.isEmpty()) && startsWithoutActivity()
+        ? ActivityManager.PROCESS_STATE_CACHED_EMPTY : ActivityManager.PROCESS_STATE_TOP;
+  }
+
+  /**
+   * A window was added. One of a stopped activity (a dialog shown by a late callback) stays hidden with its activity, as
+   * on a device, where the watch's own screens are drawn; behind the still picture nothing is.
+   */
+  static void windowAdded(View root) {
+    Host h = current;
+    if (h == null || h.controls == null || !h.controls.wearHomeShown()) return;
+    Activity a = TestActivities.activityOf(root);
+    if (a == null || !isStopped(a)) return;
+    setWindowVisible(a, false);
+    ShadowSimWindowManagerImpl.focusTop();
+  }
 
   /** "home" or "lock" while that screen is in front of the app, else null. */
   static String hiddenBy() {
@@ -2335,11 +2417,10 @@ public class Host {
     return dispatch(e, SystemClock.uptimeMillis(), List.of());
   }
 
-  /** {@code now}: the event's time, earlier than the clock's for a swipe's ({@link Drag#swipe}), whose missed moves go with it. */
+  /** {@code now}: the event's time, which is not the clock's for a swipe's ({@link Drag#swipe}) and the window's ({@link WindowTimes}), whose missed moves go with it. */
   private boolean dispatch(SimWindow.Event e, long now, List<Due> missed) {
     settledTreeRev = -1;
-    for (Due m : missed) FlightRecorder.input(m.event(), m.at());  // a replay plays each at its time
-    FlightRecorder.input(e, now);
+    FlightRecorder.input(e, now, missed);
     if (Updates.stopAsked && !stack.isEmpty() && e.type() != SimWindow.MOVE && e.type() != SimWindow.UP) Updates.stopAsked = false;  // the app is in use again
     switch (e.type()) {
       case SimWindow.DOWN, SimWindow.MOVE, SimWindow.UP, SimWindow.CANCEL -> {
@@ -2353,12 +2434,15 @@ public class Host {
       }
       case SimWindow.SECOND_DOWN, SimWindow.SECOND_UP -> {
         boolean down = e.type() == SimWindow.SECOND_DOWN;
-        if (touchTarget != null && down == (secondContact == null)) {
-          secondContact = down ? e : null;
-          sendPair(down ? MotionEvent.ACTION_POINTER_DOWN : MotionEvent.ACTION_POINTER_UP, now, e);
+        int id = fingerId(e);
+        if (touchTarget != null && down != fingers.containsKey(id)) {
+          fingers.put(id, new float[] {e.x(), e.y()});
+          sendFingers(down ? MotionEvent.ACTION_POINTER_DOWN : MotionEvent.ACTION_POINTER_UP, id, now);
+          if (!down) fingers.remove(id);
         }
       }
-      case SimWindow.TOUCH2_CENTRE, SimWindow.TOUCH2_DOWN, SimWindow.TOUCH2_MOVE, SimWindow.TOUCH2_UP -> dispatchTouch2(e, now);
+      case SimWindow.SECOND_MOVE -> fingers.computeIfPresent(fingerId(e), (id, was) -> new float[] {e.x(), e.y()});
+      case SimWindow.TOUCH2_CENTRE, SimWindow.TOUCH2_DOWN, SimWindow.TOUCH2_MOVE, SimWindow.TOUCH2_UP -> dispatchTouch2(e, now, missed);
       case SimWindow.WHEEL -> dispatchWheel(e, now, Device.current().watch());
       case SimWindow.ROTARY -> dispatchWheel(e, now, true);
       case SimWindow.BACK -> {
@@ -2367,7 +2451,7 @@ public class Host {
         if (Boolean.getBoolean("apksim.fastTransitions")) fastTransitionMs = 220;
       }
       case SimWindow.KEY -> {
-        sendKey((int) e.value(), (int) e.x(), now);
+        if (!controls.systemKey((int) e.value())) sendKey((int) e.value(), (int) e.x(), now);
         if (gridHz() < 120) postInputFrames = 4;
         if (Boolean.getBoolean("apksim.fastTransitions")) fastTransitionMs = 220;
       }
@@ -2476,7 +2560,7 @@ public class Host {
         if (c != null || d != null) {
           // Recorded as the Back it is, which a replay sends the same way (dispatchPredictiveBack, or the key to
           // onBackPressed and androidx's dispatcher); the plain Back below is recorded as it is dispatched.
-          FlightRecorder.input(new SimWindow.Event(SimWindow.BACK, 0, 0, 0), android.os.SystemClock.uptimeMillis());
+          FlightRecorder.input(new SimWindow.Event(SimWindow.BACK, 0, 0, 0));
           if (c != null) Crashes.app(c::onBackInvoked);
           else androidxCall(d, "onBackPressed");
         } else {
@@ -2601,7 +2685,7 @@ public class Host {
     }
     SystemBars.touch(e.type(), e.x(), e.y(), rootViews(), h);  // a swipe in from a bar the app hid shows it
     if (e.type() == SimWindow.DOWN) {
-      secondContact = null;
+      fingers.clear();
       downTime = now;
       lastDown = Math.round(e.x()) + "," + Math.round(e.y());
       List<View> roots = rootViews();
@@ -2627,36 +2711,39 @@ public class Host {
       sendOutsideTouches(roots, touchTarget, e, now);
     }
     if (touchTarget == null) return;
-    primaryX = e.x();
-    primaryY = e.y();
-    if (secondContact != null) {
+    fingers.put(0, new float[] {e.x(), e.y()});
+    if (fingers.size() > 1) {
       if (e.type() == SimWindow.MOVE) {
-        sendPair(MotionEvent.ACTION_MOVE, now, secondContact);
+        sendFingers(MotionEvent.ACTION_MOVE, 0, now);
         return;
       }
       if (e.type() == SimWindow.CANCEL) {
-        sendPair(MotionEvent.ACTION_CANCEL, now, secondContact);
-        secondContact = null;
+        sendFingers(MotionEvent.ACTION_CANCEL, 0, now);
+        fingers.clear();
         touchTarget = null;
         return;
       }
       // A primary release ends the gesture even if a client omitted second-up.
-      sendPair(MotionEvent.ACTION_POINTER_UP, now, secondContact);
-      secondContact = null;
+      while (fingers.size() > 1) {
+        sendFingers(MotionEvent.ACTION_POINTER_UP, fingers.lastKey(), now);
+        fingers.pollLastEntry();
+      }
     }
     int action = e.type() == SimWindow.CANCEL ? MotionEvent.ACTION_CANCEL : e.type();
     // As a device delivers it: raw coordinates on the screen, x and y in the window (Compose reads the raw ones and
     // takes the window's position off them).
     // Its samples oldest first: the last one is the event itself, those before it are its history.
     Due own = new Due(e, now), first = missed.isEmpty() ? own : missed.get(0);
-    MotionEvent m = MotionEvent.obtain(downTime, first.at(), action, first.event().x(), first.event().y(), 1f, 1f, 0, 1f, 1f,
-        ShadowSimInputManagerGlobal.TOUCHSCREEN_ID, 0);
-    for (int i = 1; i <= missed.size(); i++) {
-      Due s = i < missed.size() ? missed.get(i) : own;
-      m.addBatch(s.at(), s.event().x(), s.event().y(), 1f, 1f, 0);
+    // A finger in every event: Compose cancels a gesture whose tool type changes when a second finger comes or goes.
+    MotionEvent m = touch(action, 0, first.at(), new java.util.TreeMap<>(java.util.Map.of(0, new float[] {first.event().x(), first.event().y()})));
+    if (!missed.isEmpty()) {
+      m.offsetLocation(touchDx, touchDy);  // the samples are on the screen, as the first one was
+      for (int i = 1; i <= missed.size(); i++) {
+        Due s = i < missed.size() ? missed.get(i) : own;
+        m.addBatch(s.at(), s.event().x(), s.event().y(), 1f, 1f, 0);
+      }
+      m.offsetLocation(-touchDx, -touchDy);
     }
-    m.offsetLocation(-touchDx, -touchDy);
-    m.setSource(InputDevice.SOURCE_TOUCHSCREEN);
     if (e.type() == SimWindow.DOWN) unbufferedAsked(touchTarget);  // forgets what an earlier gesture's moves asked for
     touchTarget.dispatchTouchEvent(m);
     if (e.type() == SimWindow.DOWN) unbuffered = touchTarget != null && unbufferedAsked(touchTarget);
@@ -2721,7 +2808,14 @@ public class Host {
   private float offsetY;
   private boolean parallel;
 
-  private void dispatchTouch2(SimWindow.Event e, long now) {
+  /** A further finger's pointer id in a `touch` command. */
+  private static int finger(String s) {
+    int id = Integer.parseInt(s);
+    if (id < 1 || id > 31) throw new IllegalArgumentException("a finger after the first is 1 to 31, not " + s);
+    return id;
+  }
+
+  private void dispatchTouch2(SimWindow.Event e, long now, List<Due> missed) {
     if (e.type() == SimWindow.TOUCH2_CENTRE) {
       centreX = e.x();
       centreY = e.y();
@@ -2735,21 +2829,45 @@ public class Host {
       offsetX = 2 * (centreX - x1);
       offsetY = 2 * (centreY - y1);
     }
-    float x2 = parallel ? x1 + offsetX : 2 * centreX - x1;
-    float y2 = parallel ? y1 + offsetY : 2 * centreY - y1;
+    float x2 = secondX(x1);
+    float y2 = secondY(y1);
     if (e.type() == SimWindow.TOUCH2_DOWN) {
       dispatchTouch(new SimWindow.Event(SimWindow.DOWN, x1, y1, 0), now, List.of());
       if (touchTarget != null) touchTarget.dispatchTouchEvent(twoFingers(MotionEvent.ACTION_POINTER_DOWN, now, x1, y1, x2, y2));
     } else if (touchTarget != null && e.type() == SimWindow.TOUCH2_MOVE) {
-      touchTarget.dispatchTouchEvent(twoFingers(MotionEvent.ACTION_MOVE, now, x1, y1, x2, y2));
+      // The missed moves first, as its history (dispatchTouch).
+      Due own = new Due(e, now), first = missed.isEmpty() ? own : missed.get(0);
+      MotionEvent m = twoFingers(MotionEvent.ACTION_MOVE, first.at(), first.event().x(), first.event().y(),
+          secondX(first.event().x()), secondY(first.event().y()));
+      for (int i = 1; i <= missed.size(); i++) {
+        Due s = i < missed.size() ? missed.get(i) : own;
+        float x = s.event().x() - touchDx, y = s.event().y() - touchDy;
+        m.addBatch(s.at(), pairCoords(x, y, secondX(s.event().x()) - touchDx, secondY(s.event().y()) - touchDy), 0);
+      }
+      touchTarget.dispatchTouchEvent(m);
     } else if (touchTarget != null) {
       touchTarget.dispatchTouchEvent(twoFingers(MotionEvent.ACTION_POINTER_UP, now, x1, y1, x2, y2));
       dispatchTouch(new SimWindow.Event(SimWindow.UP, x1, y1, 0), now, List.of());
     }
   }
 
-  private void sendPair(int action, long now, SimWindow.Event second) {
-    MotionEvent event = twoFingers(action, now, primaryX, primaryY, second.x(), second.y());
+  /** Where the second finger is with the first at x: as far from it as it went down, or on the other side of the centre. */
+  private float secondX(float x) {
+    return parallel ? x + offsetX : 2 * centreX - x;
+  }
+
+  private float secondY(float y) {
+    return parallel ? y + offsetY : 2 * centreY - y;
+  }
+
+  /** The pointer id of a SECOND_* event: 1 where none was given. */
+  private static int fingerId(SimWindow.Event e) {
+    return Math.max(1, (int) e.value());
+  }
+
+  /** One event with every finger that is down; {@code id}: the one a POINTER_DOWN or POINTER_UP is about. */
+  private void sendFingers(int action, int id, long now) {
+    MotionEvent event = touch(action, id, now, fingers);
     try {
       touchTarget.dispatchTouchEvent(event);
     } finally {
@@ -2758,25 +2876,41 @@ public class Host {
   }
 
   private MotionEvent twoFingers(int action, long now, float x1, float y1, float x2, float y2) {
-    MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[2];
-    MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[2];
-    float[][] at = {{x1, y1}, {x2, y2}};
-    for (int i = 0; i < 2; i++) {
+    return touch(action, 1, now, new java.util.TreeMap<>(java.util.Map.of(0, new float[] {x1, y1}, 1, new float[] {x2, y2})));
+  }
+
+  private MotionEvent touch(int action, int id, long now, java.util.TreeMap<Integer, float[]> fingers) {
+    int n = fingers.size();
+    MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[n];
+    MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[n];
+    int i = 0;
+    for (java.util.Map.Entry<Integer, float[]> f : fingers.entrySet()) {
       props[i] = new MotionEvent.PointerProperties();
-      props[i].id = i;
+      props[i].id = f.getKey();
       props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
       coords[i] = new MotionEvent.PointerCoords();
-      coords[i].x = at[i][0];
-      coords[i].y = at[i][1];
+      coords[i].x = f.getValue()[0];
+      coords[i].y = f.getValue()[1];
       coords[i].pressure = 1;
       coords[i].size = 1;
+      i++;
     }
     int masked = action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP
-        ? action | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT) : action;
-    MotionEvent m = MotionEvent.obtain(downTime, now, masked, 2, props, coords, 0, 0, 1f, 1f,
+        ? action | (fingers.headMap(id).size() << MotionEvent.ACTION_POINTER_INDEX_SHIFT) : action;
+    MotionEvent m = MotionEvent.obtain(downTime, now, masked, n, props, coords, 0, 0, 1f, 1f,
         ShadowSimInputManagerGlobal.TOUCHSCREEN_ID, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
     m.offsetLocation(-touchDx, -touchDy);  // raw on the screen, x and y in the window
     return m;
+  }
+
+  private static MotionEvent.PointerCoords[] pairCoords(float x1, float y1, float x2, float y2) {
+    MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords(), new MotionEvent.PointerCoords()};
+    coords[0].x = x1;
+    coords[0].y = y1;
+    coords[1].x = x2;
+    coords[1].y = y2;
+    for (MotionEvent.PointerCoords c : coords) c.pressure = c.size = 1;
+    return coords;
   }
 
   private void dispatchWheel(SimWindow.Event e, long now, boolean rotary) {
@@ -3257,6 +3391,29 @@ public class Host {
         && !SharedSurface.active();
   }
 
+  /** The screen as Host shows it (every window, dim and hidden windows as drawn), or null before a frame exists. Main thread. */
+  private Bitmap screenBitmap() {
+    flushRaster();
+    Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    boolean[] got = {false};
+    hw.withLatestFrame(pixels -> {
+      if (pixels.capacity() < w * h * 4) return;
+      pixels.rewind();
+      b.copyPixelsFromBuffer(pixels);
+      pixels.rewind();
+      got[0] = true;
+    });
+    if (got[0]) return b;
+    b.recycle();
+    return null;
+  }
+
+  /** What the running Host shows now, for UiAutomation.takeScreenshot; null when no Host runs (a test run). Main thread. */
+  static Bitmap runningScreen() {
+    Host h = current;
+    return h == null ? null : h.screenBitmap();
+  }
+
   private void flushRaster() {
     if (!rasterDirty && !hw.isSurfaceTrimmed()) return;
     List<View> roots = rootViews();
@@ -3322,19 +3479,7 @@ public class Host {
 
       @Override
       public Bitmap screen() {
-        flushRaster();
-        Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        boolean[] got = {false};
-        hw.withLatestFrame(pixels -> {
-          if (pixels.capacity() < w * h * 4) return;
-          pixels.rewind();
-          b.copyPixelsFromBuffer(pixels);
-          pixels.rewind();
-          got[0] = true;
-        });
-        if (got[0]) return b;
-        b.recycle();
-        return null;
+        return screenBitmap();
       }
 
       @Override
@@ -3499,6 +3644,8 @@ public class Host {
     if (cmd == null) return;
     try {
       System.err.println("[apksim] menu: " + cmd + " -> " + runCommand(cmd.split(" ")));
+      // A click on its banner brings the app back from the home or lock screen, as one anywhere else there does.
+      if (cmd.startsWith("notifications open") && controls.hidden()) controls.show();
     } catch (Crashes.AppCrash crash) {
       System.err.println("[apksim] menu: " + cmd + ": the app crashed");
       throw crash;  // to Host's crash path, as a command's
@@ -3615,7 +3762,7 @@ public class Host {
     if (a.length != 2 || !a[1].matches("[a-f0-9]{32}")) return Answers.failed("error: expected a task id");
     if (stack.isEmpty() || dataDir == null || Control.port() == 0 || Restarts.mode() == Restarts.SESSION
         || System.getProperty("apksim.replay") != null) return Answers.failed("error: need a standalone app with a task");
-    boolean foreground = !controls.hidden();
+    boolean foreground = !controls.away();
     Path task = Files.createFile(taskFile(a[1]), java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
         java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
     try {
@@ -3628,7 +3775,7 @@ public class Host {
         Files.deleteIfExists(task);
       } finally {
         // Only reached on failure. Leave an already backgrounded task alone.
-        if (foreground && controls.hidden()) controls.run(new String[] {"resume"});
+        if (foreground && controls.away()) controls.run(new String[] {"resume"});
       }
     }
   }
@@ -3686,8 +3833,8 @@ public class Host {
         return "ok";
       }
       case "touch" -> {
-        // touch ACTION X Y: the control protocol also accepts a stationary second finger.
-        // UiAutomation's injectInputEvent sends only the primary contact.
+        // touch ACTION X Y: one finger. second-down and second-up X Y [ID] are for further ones (ID 1 to 31, 1 when left
+        // out), and move X Y [ID X Y]... moves them with the first. UiAutomation's injectInputEvent comes here too.
         int type = switch (a[1]) {
           case "down" -> SimWindow.DOWN;
           case "move" -> SimWindow.MOVE;
@@ -3697,7 +3844,14 @@ public class Host {
           case "second-up" -> SimWindow.SECOND_UP;
           default -> throw new IllegalArgumentException("touch down|move|up|cancel|second-down|second-up X Y");
         };
-        pendingScript.add(new SimWindow.Event(type, Float.parseFloat(a[2]), Float.parseFloat(a[3]), 0));
+        boolean further = type == SimWindow.SECOND_DOWN || type == SimWindow.SECOND_UP;
+        SimWindow.Event touch = new SimWindow.Event(type, Float.parseFloat(a[2]), Float.parseFloat(a[3]), further && a.length > 4 ? finger(a[4]) : 0);
+        List<SimWindow.Event> moved = new java.util.ArrayList<>();
+        for (int i = 4; type == SimWindow.MOVE && i < a.length; i += 3) {
+          moved.add(new SimWindow.Event(SimWindow.SECOND_MOVE, Float.parseFloat(a[i + 1]), Float.parseFloat(a[i + 2]), finger(a[i])));
+        }
+        pendingScript.addAll(moved);  // once all of the line is read: a wrong one moves nothing
+        pendingScript.add(touch);
       }
       case "wheel" -> pendingScript.add(new SimWindow.Event(SimWindow.WHEEL, Float.parseFloat(a[1]), Float.parseFloat(a[2]), Float.parseFloat(a[3])));
       case "type" -> {
@@ -3977,7 +4131,7 @@ public class Host {
       }
       case "shaders" -> {
         return TrackedRuntimeShader.report() + " effects: runtime=" + dev.apksim.gpu.GpuEffects.runtimeEffects + " blur=" + dev.apksim.gpu.GpuEffects.otherEffects
-            + " | " + GpuFallbacks.report(false);
+            + " | " + GpuFallbacks.report(false) + HwuiPatch.report();
       }
       case "fps" -> {
         // Frames that reached the window since the last `fps`, and what each stage cost on average.

@@ -33,8 +33,9 @@ import org.robolectric.shadows.ShadowAlarmManager;
 /**
  * Work that runs outside activities, which Robolectric records and a device's system server would run: started
  * services (startService, startForegroundService), JobScheduler jobs (and so WorkManager's SystemJobService), and
- * alarms (fired by Robolectric itself once {@link #enableAlarms} is on, as the clock reaches them). Jobs run when their
- * delay has passed; network and battery constraints count as met, charging and idle ones wait for `jobs run ID`.
+ * alarms (on the elapsedRealtime clock Robolectric fires them itself once {@link #enableAlarms} is on, on the wall clock
+ * TimeZones.ShadowSimAlarmManager does). Jobs run when their delay has passed; network and battery constraints count as
+ * met, charging and idle ones wait for `jobs run ID`.
  */
 final class BackgroundWork {
   private final Application app;

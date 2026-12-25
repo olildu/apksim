@@ -8,6 +8,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowAlarmManager;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * The device's time zone: `--timezone ZONE` (-Dapksim.timezone) at each setup, before the Application exists, and the
@@ -100,6 +101,195 @@ final class TimeZones {
    */
   @Implements(android.app.AlarmManager.class)
   public static class ShadowSimAlarmManager extends ShadowAlarmManager {
+    /** Shared monitor for {@link #first}, {@link #sharedAlarms}, {@link #nextWallClockAt}, and alarm mutations. */
+    private static final Object LOCK = new Object();
+
+    /**
+     * The first alarm manager of a running instance. The others (each context that asks for the service gets one) share
+     * its alarms: Robolectric keeps a list per manager, but an app's alarms are its own whichever context set them, so
+     * setting one again replaces it and any context can cancel it.
+     */
+    private static volatile ShadowSimAlarmManager first;
+
+    /**
+     * The shared {@code ShadowAlarmManager.scheduledAlarms} queue of {@link #first}, cached once so recomputing
+     * {@link #nextWallClockAt} and checking due alarms never copies the queue or reflects on every call.
+     */
+    private static volatile java.util.Collection<? extends ScheduledAlarm> sharedAlarms;
+
+    /**
+     * Earliest trigger time (ms since epoch) of any scheduled wall-clock (RTC / RTC_WAKEUP) alarm, or
+     * {@link Long#MAX_VALUE} when none is scheduled. Read lock-free on every turn of {@link Host}'s loop so frames
+     * with no due wall-clock alarm allocate nothing.
+     */
+    private static volatile long nextWallClockAt = Long.MAX_VALUE;
+
+    /** Nesting depth of {@link #runSet} / {@link #reset} under {@link #LOCK}, suppressing intermediate recomputes. */
+    private static int inSet;
+
+    public ShadowSimAlarmManager() {
+      if (TestActivities.testRun()) return;
+      synchronized (LOCK) {
+        if (first == null) {
+          sharedAlarms = ReflectionHelpers.getField(this, "scheduledAlarms");
+          first = this;
+        } else {
+          ReflectionHelpers.setField(ShadowAlarmManager.class, this, "scheduledAlarms", sharedAlarms);
+        }
+      }
+    }
+
+    /** Clears shared alarm state between tests or after standby warm-up (SimRunner.resetState, if loaded). */
+    static void resetSim() {
+      synchronized (LOCK) {
+        first = null;
+        sharedAlarms = null;
+        nextWallClockAt = Long.MAX_VALUE;
+        inSet = 0;
+      }
+    }
+
+    /**
+     * Fires the alarms set for a time of day (RTC, RTC_WAKEUP, setAlarmClock) that the clock the app sees has reached,
+     * earliest first, from Host's loop: a `clock` command makes them due, as setting the time does on a device.
+     * Robolectric posts every alarm at its time minus elapsedRealtime; one counted from 1970 was decades away and never
+     * fired.
+     */
+    static void fireWallClockAlarms() {
+      long next = nextWallClockAt;
+      if (next == Long.MAX_VALUE || SimClock.currentTimeMillis() < next) return;
+      synchronized (LOCK) {
+        ShadowSimAlarmManager manager = first;
+        java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
+        if (manager == null || alarms == null) {
+          nextWallClockAt = Long.MAX_VALUE;
+          return;
+        }
+        long now = SimClock.currentTimeMillis();
+        if (nextWallClockAt == Long.MAX_VALUE || now < nextWallClockAt) return;
+        try {
+          for (ScheduledAlarm a : wallClockAlarmsByLocked(now)) {
+            synchronized (alarms) {
+              if (!alarms.contains(a)) continue;  // cancelled or removed on a listener's executor thread
+              ScheduledAlarm due = a;
+              long last = lastPassed(a.getType(), a.getTriggerAtMs(), a.getIntervalMs());
+              if (last != a.getTriggerAtMs()) {
+                manager.reset(a, last);
+                due = findReplacementLocked(a);
+                if (due == null || !alarms.contains(due)) continue;
+              }
+              ScheduledAlarm fire = due;
+              Crashes.app(() -> manager.fireAlarm(fire));
+            }
+          }
+        } finally {
+          recomputeNextWallClockLocked();
+        }
+      }
+    }
+
+    /** Whether one of them is due within ms: `settle` waits for it, as for a message on the main looper. */
+    static boolean wallClockAlarmWithin(long ms) {
+      long next = nextWallClockAt;
+      if (next == Long.MAX_VALUE) return false;
+      long now = SimClock.currentTimeMillis();
+      long horizon = ms > 0 && now > Long.MAX_VALUE - ms ? Long.MAX_VALUE : now + ms;
+      if (next > horizon) return false;
+      synchronized (LOCK) {
+        recomputeNextWallClockLocked();
+        long updated = nextWallClockAt;
+        return updated != Long.MAX_VALUE && updated <= horizon;
+      }
+    }
+
+    private static java.util.List<ScheduledAlarm> wallClockAlarmsByLocked(long time) {
+      java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
+      if (alarms == null) return java.util.List.of();
+      java.util.List<ScheduledAlarm> due = new java.util.ArrayList<>();
+      synchronized (alarms) {
+        for (ScheduledAlarm a : alarms) {
+          if (wallClock(a.getType()) && a.getTriggerAtMs() <= time) due.add(a);
+        }
+      }
+      java.util.Collections.sort(due);
+      return due;
+    }
+
+    private static ScheduledAlarm findReplacementLocked(ScheduledAlarm a) {
+      java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
+      if (alarms == null) return null;
+      synchronized (alarms) {
+        for (ScheduledAlarm s : alarms) {
+          if (a.operation != null ? s.operation == a.operation
+              : (a.onAlarmListener != null && s.onAlarmListener == a.onAlarmListener)) {
+            return s;
+          }
+        }
+      }
+      return null;
+    }
+
+    private static void recomputeNextWallClockLocked() {
+      java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
+      if (alarms == null) {
+        nextWallClockAt = Long.MAX_VALUE;
+        return;
+      }
+      long earliest = Long.MAX_VALUE;
+      synchronized (alarms) {
+        for (ScheduledAlarm a : alarms) {
+          if (wallClock(a.getType()) && a.getTriggerAtMs() < earliest) earliest = a.getTriggerAtMs();
+        }
+      }
+      nextWallClockAt = earliest;
+    }
+
+    private static boolean wallClock(int type) {
+      return type == android.app.AlarmManager.RTC || type == android.app.AlarmManager.RTC_WAKEUP;
+    }
+
+    private void reset(ScheduledAlarm a, long triggerAtMs) {
+      inSet++;
+      try {
+        if (a.operation != null) {
+          super.set(a.getType(), triggerAtMs, a.getWindowLengthMs(), a.getIntervalMs(), a.operation, a.getWorkSource());
+        } else if (a.onAlarmListener != null) {
+          super.set(a.getType(), triggerAtMs, a.getWindowLengthMs(), a.getIntervalMs(),
+              a.getTag(), a.onAlarmListener, a.handler, a.getWorkSource());
+        }
+      } finally {
+        inSet--;
+      }
+    }
+
+    /**
+     * The last of a repeating wall-clock alarm's times that has passed: AlarmManagerService delivers one alarm for all
+     * it missed. Negative triggers clamp to 0 (as AlarmManagerService does, avoiding signed overflow). A start near
+     * 1970 ("now") would also be due at once in Robolectric's own schedule, and fire twice.
+     */
+    private static long lastPassed(int type, long triggerAtMs, long intervalMs) {
+      if (TestActivities.testRun() || !wallClock(type) || intervalMs <= 0) return triggerAtMs;
+      long start = Math.max(0L, triggerAtMs);
+      long now = SimClock.currentTimeMillis();
+      if (now <= start) return start;
+      long late = now - start;
+      if (late < intervalMs) return start;
+      return start + (late / intervalMs) * intervalMs;
+    }
+
+    private void runSet(Runnable call) {
+      synchronized (LOCK) {
+        checkLimit();
+        inSet++;
+        try {
+          call.run();
+        } finally {
+          inSet--;
+          recomputeNextWallClockLocked();
+        }
+      }
+    }
+
     @Implementation
     @Override
     protected void setTimeZone(String timeZone) {
@@ -159,134 +349,115 @@ final class TimeZones {
     @Implementation
     @Override
     protected void set(int type, long triggerAtMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.set(type, triggerAtMs, operation);
+      runSet(() -> super.set(type, triggerAtMs, operation));
     }
 
     @Implementation
     @Override
     protected void set(int type, long triggerAtMs, String tag, android.app.AlarmManager.OnAlarmListener listener, android.os.Handler handler) {
-      checkLimit();
-      super.set(type, triggerAtMs, tag, listener, handler);
+      runSet(() -> super.set(type, triggerAtMs, tag, listener, handler));
     }
 
     @Implementation
     @Override
     protected void setRepeating(int type, long triggerAtMs, long intervalMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setRepeating(type, triggerAtMs, intervalMs, operation);
+      runSet(() -> super.setRepeating(type, lastPassed(type, triggerAtMs, intervalMs), intervalMs, operation));
     }
 
     @Implementation
     @Override
     protected void setWindow(int type, long windowStartMs, long windowLengthMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setWindow(type, windowStartMs, windowLengthMs, operation);
+      runSet(() -> super.setWindow(type, windowStartMs, windowLengthMs, operation));
     }
 
     @Implementation
     @Override
     protected void setWindow(int type, long windowStartMs, long windowLengthMs, String tag, android.app.AlarmManager.OnAlarmListener listener, android.os.Handler handler) {
-      checkLimit();
-      super.setWindow(type, windowStartMs, windowLengthMs, tag, listener, handler);
+      runSet(() -> super.setWindow(type, windowStartMs, windowLengthMs, tag, listener, handler));
     }
 
     @Implementation(minSdk = 34)
     @Override
     protected void setWindow(int type, long windowStartMs, long windowLengthMs, String tag, java.util.concurrent.Executor executor, android.app.AlarmManager.OnAlarmListener listener) {
-      checkLimit();
-      super.setWindow(type, windowStartMs, windowLengthMs, tag, executor, listener);
+      runSet(() -> super.setWindow(type, windowStartMs, windowLengthMs, tag, executor, listener));
     }
 
     @Implementation(minSdk = 34)
     @Override
     protected void setWindow(int type, long windowStartMs, long windowLengthMs, String tag, java.util.concurrent.Executor executor, android.os.WorkSource workSource, android.app.AlarmManager.OnAlarmListener listener) {
-      checkLimit();
-      super.setWindow(type, windowStartMs, windowLengthMs, tag, executor, workSource, listener);
+      runSet(() -> super.setWindow(type, windowStartMs, windowLengthMs, tag, executor, workSource, listener));
     }
 
     @Implementation(minSdk = 31)
     @Override
     protected void setPrioritized(int type, long windowStartMs, long windowLengthMs, String tag, java.util.concurrent.Executor executor, android.app.AlarmManager.OnAlarmListener listener) {
-      checkLimit();
-      super.setPrioritized(type, windowStartMs, windowLengthMs, tag, executor, listener);
+      runSet(() -> super.setPrioritized(type, windowStartMs, windowLengthMs, tag, executor, listener));
     }
 
     @Implementation
     @Override
     protected void setExact(int type, long triggerAtMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setExact(type, triggerAtMs, operation);
+      runSet(() -> super.setExact(type, triggerAtMs, operation));
     }
 
     @Implementation
     @Override
     protected void setExact(int type, long triggerAtTime, String tag, android.app.AlarmManager.OnAlarmListener listener, android.os.Handler targetHandler) {
-      checkLimit();
-      super.setExact(type, triggerAtTime, tag, listener, targetHandler);
+      runSet(() -> super.setExact(type, triggerAtTime, tag, listener, targetHandler));
     }
 
     @Implementation
     @Override
     protected void setAlarmClock(android.app.AlarmManager.AlarmClockInfo info, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setAlarmClock(info, operation);
+      runSet(() -> super.setAlarmClock(info, operation));
     }
 
     @Implementation
     @Override
     protected void set(int type, long triggerAtMs, long windowLengthMs, long intervalMs, android.app.PendingIntent operation, android.os.WorkSource workSource) {
-      checkLimit();
-      super.set(type, triggerAtMs, windowLengthMs, intervalMs, operation, workSource);
+      runSet(() -> super.set(type, lastPassed(type, triggerAtMs, intervalMs), windowLengthMs, intervalMs, operation, workSource));
     }
 
     @Implementation
     @Override
     protected void set(int type, long triggerAtMs, long windowLengthMs, long intervalMs, String tag, android.app.AlarmManager.OnAlarmListener listener, android.os.Handler targetHandler, android.os.WorkSource workSource) {
-      checkLimit();
-      super.set(type, triggerAtMs, windowLengthMs, intervalMs, tag, listener, targetHandler, workSource);
+      runSet(() -> super.set(type, lastPassed(type, triggerAtMs, intervalMs), windowLengthMs, intervalMs, tag, listener, targetHandler, workSource));
     }
 
     @Implementation
     @Override
     protected void set(int type, long triggerAtMs, long windowLengthMs, long intervalMs, android.app.AlarmManager.OnAlarmListener listener, android.os.Handler targetHandler, android.os.WorkSource workSource) {
-      checkLimit();
-      super.set(type, triggerAtMs, windowLengthMs, intervalMs, listener, targetHandler, workSource);
+      runSet(() -> super.set(type, lastPassed(type, triggerAtMs, intervalMs), windowLengthMs, intervalMs, listener, targetHandler, workSource));
     }
 
     @Implementation(minSdk = 31)
     @Override
     protected void setExact(int type, long triggerAtMs, String tag, java.util.concurrent.Executor executor, android.os.WorkSource workSource, android.app.AlarmManager.OnAlarmListener listener) {
-      checkLimit();
-      super.setExact(type, triggerAtMs, tag, executor, workSource, listener);
+      runSet(() -> super.setExact(type, triggerAtMs, tag, executor, workSource, listener));
     }
 
     @Implementation
     @Override
     protected void setInexactRepeating(int type, long triggerAtMs, long intervalMillis, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setInexactRepeating(type, triggerAtMs, intervalMillis, operation);
+      runSet(() -> super.setInexactRepeating(type, lastPassed(type, triggerAtMs, intervalMillis), intervalMillis, operation));
     }
 
     @Implementation
     @Override
     protected void setAndAllowWhileIdle(int type, long triggerAtMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setAndAllowWhileIdle(type, triggerAtMs, operation);
+      runSet(() -> super.setAndAllowWhileIdle(type, triggerAtMs, operation));
     }
 
     @Implementation
     @Override
     protected void setExactAndAllowWhileIdle(int type, long triggerAtMs, android.app.PendingIntent operation) {
-      checkLimit();
-      super.setExactAndAllowWhileIdle(type, triggerAtMs, operation);
+      runSet(() -> super.setExactAndAllowWhileIdle(type, triggerAtMs, operation));
     }
 
     @Implementation(minSdk = 34)
     @Override
     protected void setExactAndAllowWhileIdle(int type, long triggerAtMs, String tag, java.util.concurrent.Executor executor, android.os.WorkSource workSource, android.app.AlarmManager.OnAlarmListener listener) {
-      checkLimit();
-      super.setExactAndAllowWhileIdle(type, triggerAtMs, tag, executor, workSource, listener);
+      runSet(() -> super.setExactAndAllowWhileIdle(type, triggerAtMs, tag, executor, workSource, listener));
     }
 
     /** Android 17 public 5-arg overload calls setImpl directly; Robolectric 4.18.1 shadows only the 6-arg WorkSource one. */
@@ -301,6 +472,65 @@ final class TimeZones {
       java.util.Objects.requireNonNull(executor);
       java.util.Objects.requireNonNull(listener);
       setExactAndAllowWhileIdle(type, triggerAtMillis, tag, executor, null, listener);
+    }
+
+    @Implementation
+    @Override
+    protected void cancel(android.app.PendingIntent operation) {
+      synchronized (LOCK) {
+        try {
+          super.cancel(operation);
+        } finally {
+          if (inSet == 0) recomputeNextWallClockLocked();
+        }
+      }
+    }
+
+    @Implementation
+    @Override
+    protected void cancel(android.app.AlarmManager.OnAlarmListener listener) {
+      synchronized (LOCK) {
+        try {
+          super.cancel(listener);
+        } finally {
+          if (inSet == 0) recomputeNextWallClockLocked();
+        }
+      }
+    }
+
+    @Implementation(minSdk = 34)
+    @Override
+    protected void cancelAll() {
+      synchronized (LOCK) {
+        try {
+          super.cancelAll();
+        } finally {
+          if (inSet == 0) recomputeNextWallClockLocked();
+        }
+      }
+    }
+
+    @Deprecated
+    @Override
+    public ScheduledAlarm getNextScheduledAlarm() {
+      synchronized (LOCK) {
+        try {
+          return super.getNextScheduledAlarm();
+        } finally {
+          recomputeNextWallClockLocked();
+        }
+      }
+    }
+
+    @Override
+    public void fireAlarm(ScheduledAlarm alarm) {
+      synchronized (LOCK) {
+        try {
+          super.fireAlarm(alarm);
+        } finally {
+          recomputeNextWallClockLocked();
+        }
+      }
     }
   }
 }

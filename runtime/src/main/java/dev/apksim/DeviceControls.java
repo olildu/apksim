@@ -2,7 +2,6 @@ package dev.apksim;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.app.ActivityManager.RunningAppProcessInfo;
 import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -45,7 +44,11 @@ final class DeviceControls {
   interface Resizer {
     void resize(int w, int h, boolean actualSize);
   }
-  private String hiddenBy;
+  private volatile String hiddenBy;  // read from any thread (Host.processState)
+  /** The watch's own screens while they are in front of the app (--launcher), else null. */
+  private WearHome wearHome;
+  /** The affinity of the task each activity is in, as far as the list of apps has asked ({@link #startFromLauncher}). */
+  private final java.util.Map<ActivityController<? extends Activity>, String> taskOf = new java.util.WeakHashMap<>();
   private final Permissions permissions;
   private final ActivityResults results = new ActivityResults();
   private final SoftKeyboard keyboard;
@@ -135,7 +138,117 @@ final class DeviceControls {
 
   /** True while the app is behind the home screen or the lock screen: nothing to draw, a tap brings it back. */
   boolean hidden() {
+    return hiddenBy != null && wearHome == null;
+  }
+
+  /** True while the app's activities are stopped behind a system screen, also one that is drawn ({@link WearHome}). */
+  boolean away() {
     return hiddenBy != null;
+  }
+
+  /** Whether leaving the app goes to the watch's own screens (--launcher). */
+  static boolean launcher() {
+    return Boolean.getBoolean("apksim.wearHome") && Device.current().watch();
+  }
+
+  /** A key the system takes before the app, with the watch's own screens there: Home, and the crown's button. */
+  boolean systemKey(int code) {
+    if (code != android.view.KeyEvent.KEYCODE_HOME && code != android.view.KeyEvent.KEYCODE_STEM_PRIMARY || !launcher()) return false;
+    if (hiddenBy == null) hide("home");
+    else if (wearHome != null && code == android.view.KeyEvent.KEYCODE_STEM_PRIMARY) wearHome.crown();
+    else if (wearHome != null && !wearHome.screen().equals(WearHome.FACE)) wearHome.show(WearHome.FACE);
+    return true;
+  }
+
+  /** The last activity has finished, or none was started: a watch shows its face. */
+  void showWearHome() {
+    hide("home", false);
+  }
+
+  /** An activity is being started: the watch's own screens go, if one is shown, and the caller arranges the stack. */
+  boolean leaveWearHome() {
+    if (wearHome == null) return false;
+    wearHome.close();
+    wearHome = null;
+    hiddenBy = null;
+    keyboard.covered(false);
+    AgentEvents.note("screen", "resume");
+    return true;
+  }
+
+  private String launcherCommand(String[] a) {
+    String to = a.length > 1 ? a[1] : "status";
+    if (a.length > 2 || !java.util.List.of("status", WearHome.FACE, WearHome.APPS).contains(to)) return Answers.failed("usage: launcher [status|face|apps]");
+    if (!launcher()) return Answers.failed("error: no launcher (start a watch with --launcher)");
+    if (to.equals("status")) return wearHome != null ? wearHome.screen() : hiddenBy != null ? hiddenBy : "app";
+    if (hiddenBy == null) hide("home");
+    if (wearHome == null) return Answers.failed("error: behind the " + hiddenBy + " screen");
+    if (!wearHome.screen().equals(to)) wearHome.show(to);
+    return "ok";
+  }
+
+  /** True while one of the watch's own screens is in front ({@link WearHome}). */
+  boolean wearHomeShown() {
+    return wearHome != null;
+  }
+
+  /**
+   * An app tapped in the list. A task that is there comes to the front as it is, whichever activity started it, as
+   * FLAG_ACTIVITY_RESET_TASK_IF_NEEDED has it on a device; an activity of another affinity has a task of its own.
+   */
+  private void startFromLauncher(Intent intent) {
+    String wanted = affinity(intent.getComponent());
+    // The one stack, bottom first, as the tasks a device would have: one begins with an activity started as NEW_TASK whose
+    // affinity is not that of the task below it. An activity stays in its task when the stack is put in another order.
+    java.util.List<ActivityController<? extends Activity>> task = new java.util.ArrayList<>();
+    String affinity = null;
+    for (var it = stack.descendingIterator(); it.hasNext(); ) {
+      ActivityController<? extends Activity> c = it.next();
+      if (taskOf.containsKey(c)) {
+        affinity = taskOf.get(c);
+      } else {
+        Intent started = c.get().getIntent();
+        if (c == stack.peekLast() || started != null && (started.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) affinity = affinity(c.get().getComponentName());
+        taskOf.put(c, affinity);
+      }
+      if (java.util.Objects.equals(affinity, wanted)) task.add(c);
+    }
+    if (task.isEmpty()) {
+      app.startActivity(intent);  // Host.start takes these screens away; the tasks behind them stay stopped
+      return;
+    }
+    for (ActivityController<? extends Activity> c : task) {
+      stack.remove(c);
+      stack.push(c);
+    }
+    if (hears(intent.getComponent(), task)) app.startActivity(intent);  // Host.deliverToRunning
+    else show();
+  }
+
+  /**
+   * Whether an activity of {@code task}, bottom first, gets the launcher's intent (onNewIntent), as on a device: a singleTask one,
+   * which finishes those above it, and a singleTop one on top. Otherwise the task only comes to the front.
+   */
+  private boolean hears(android.content.ComponentName wanted, java.util.List<ActivityController<? extends Activity>> task) {
+    int mode;
+    try {
+      mode = app.getPackageManager().getActivityInfo(wanted, 0).launchMode;
+    } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+      return false;
+    }
+    String name = AppInfo.activityClass(wanted.getClassName());
+    if (mode == android.content.pm.ActivityInfo.LAUNCH_SINGLE_TOP) return task.get(task.size() - 1).get().getClass().getName().equals(name);
+    if (mode != android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK && mode != android.content.pm.ActivityInfo.LAUNCH_SINGLE_INSTANCE) return false;
+    for (ActivityController<? extends Activity> c : task) if (c.get().getClass().getName().equals(name)) return true;
+    return false;
+  }
+
+  private String affinity(android.content.ComponentName c) {
+    try {
+      return app.getPackageManager().getActivityInfo(c, 0).taskAffinity;
+    } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+      return null;
+    }
   }
 
   private String push(String spec) {
@@ -206,7 +319,7 @@ final class DeviceControls {
   }
 
   private Notifications notifications() {
-    if (notifications == null) notifications = new Notifications(app);
+    if (notifications == null) notifications = new Notifications(app, this::show);
     return notifications;
   }
 
@@ -569,6 +682,10 @@ final class DeviceControls {
       case "resume", "unlock" -> {
         return show();
       }
+      case "launcher" -> {
+        // launcher [status|face|apps]: the watch's own screens (WearHome, --launcher); status answers app, face or apps.
+        return launcherCommand(a);
+      }
       case "sysbars" -> {
         // sysbars: the system bars as a window that draws them must (the system shell, native/shell.m, draws them over
         // a headless instance's frames): their heights in display pixels, and whether their icons are dark.
@@ -743,7 +860,7 @@ final class DeviceControls {
         return Sensors.command(a);
       }
       case "whs" -> {
-        // whs [distance METRES | calories KCAL]: a watch's Health Services (dev.apksim.wear.HealthServices).
+        // whs [distance METRES | calories KCAL | floors N]: a watch's Health Services (dev.apksim.wear.HealthServices).
         if (!Device.current().watch()) return Answers.failed("error: whs: the device is not a watch");
         return dev.apksim.wear.HealthServices.command(a);
       }
@@ -1021,7 +1138,7 @@ final class DeviceControls {
 
   /** Gives a frame stream what the window shows while the app is hidden. */
   void streamHidden() {
-    if (hiddenBy != null && FrameStream.active()) FrameStream.placeholder(placeholder(hiddenBy), w, h);
+    if (hidden() && FrameStream.active()) FrameStream.placeholder(placeholder(hiddenBy), w, h);
   }
 
   String hiddenBy() {
@@ -1033,38 +1150,35 @@ final class DeviceControls {
   }
 
   private String hide(String why, boolean leaving) {
-    if (hiddenBy != null) return "already " + hiddenBy;
+    boolean wear = why.equals("home") && launcher();
+    if (wear && wearHome != null && !wearHome.screen().equals(WearHome.FACE)) {
+      wearHome.show(WearHome.FACE);
+      return "ok";
+    }
+    if (hiddenBy != null && (wearHome == null || wear)) return "already " + hiddenBy;
     ActivityController<? extends Activity> top = stack.peek();
-    if (top == null) return Answers.failed("no activity");
+    if (top == null && !launcher()) return Answers.failed("no activity");
+    if (wearHome != null) wearHome.close();  // the lock screen, over the watch's own
+    wearHome = null;
     Crashes.app(() -> {
-      if (why.equals("home") && leaving) top.userLeaving();
+      if (why.equals("home") && leaving && top != null) top.userLeaving();
       Host.arrange(new java.util.ArrayList<>(stack), true);  // every visible one stopped and hidden
       if (why.equals("home")) app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
     });
-    processImportance(why.equals("lock") ? RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING
-        : RunningAppProcessInfo.IMPORTANCE_CACHED);
     hiddenBy = why;
-    FrameStream.hidden(true);
+    keyboard.covered(true);
     AgentEvents.note("screen", why);
+    if (wear) {
+      wearHome = new WearHome(app, this::startFromLauncher);
+      wearHome.show(WearHome.FACE);
+      return "ok";
+    }
+    FrameStream.hidden(true);
     ByteBuffer screen = placeholder(why);
     // A stream shows where the app went (a touch there brings it back, as in the window).
     if (FrameStream.active()) FrameStream.placeholder(screen, w, h);
     SimWindow.present(screen);
     return "ok";
-  }
-
-  /**
-   * What ActivityManager says of the app's process (getRunningAppProcesses, getMyMemoryState). Firebase Messaging asks
-   * it whether the app is in front: a message is shown as a notification, or handed to Flutter's background handler,
-   * only when it is not.
-   */
-  private void processImportance(int importance) {
-    List<RunningAppProcessInfo> running =
-        app.getSystemService(android.app.ActivityManager.class).getRunningAppProcesses();
-    if (running == null) return;
-    for (RunningAppProcessInfo p : running) {
-      if (p.pid == android.os.Process.myPid()) p.importance = importance;
-    }
   }
 
   /**
@@ -1080,10 +1194,19 @@ final class DeviceControls {
   /** Brings the app back from the home or lock screen. */
   String show() {
     if (hiddenBy == null) return "not hidden";
+    if (stack.isEmpty() && launcher()) {
+      if (wearHome != null) return Answers.failed("no activity");
+      hiddenBy = null;
+      FrameStream.hidden(false);
+      showWearHome();
+      return "ok";
+    }
+    if (wearHome != null) wearHome.close();
+    wearHome = null;
     hiddenBy = null;
+    keyboard.covered(false);
     FrameStream.hidden(false);
     AgentEvents.note("screen", "resume");
-    processImportance(RunningAppProcessInfo.IMPORTANCE_FOREGROUND);  // before onStart, as on a device
     ActivityController<? extends Activity> top = stack.peek();
     if (top != null) {
       Host.arrange(new java.util.ArrayList<>(stack), false);
@@ -1553,9 +1676,17 @@ final class DeviceControls {
   /** "fr-FR" or "fr": sets the resource qualifier and the JVM default the app's formatting uses. */
   private static void applyLocale(String tag) {
     Locale locale = Locale.forLanguageTag(tag);
-    String q = locale.getLanguage() + (locale.getCountry().isEmpty() ? "" : "-r" + locale.getCountry());
-    overlayQualifiers("+" + q);
+    overlayQualifiers("+" + localeQualifier(locale));
     Locale.setDefault(locale);
+  }
+
+  /**
+   * The resource qualifier of a locale: "pt" or "pt-rBR". A numeric region ("es-419") has no qualifier: the parser
+   * takes only two-letter countries, so "es" stands for it.
+   */
+  static String localeQualifier(Locale locale) {
+    String country = locale.getCountry();
+    return locale.getLanguage() + (country.length() == 2 ? "-r" + country : "");
   }
 
   /**
@@ -1601,6 +1732,10 @@ final class DeviceControls {
       }
       Host.arrange(new java.util.ArrayList<>(stack), hiddenBy != null);
     });
+    if (wearHome != null) {
+      if (launcher()) wearHome.show(wearHome.screen());  // drawn anew for the new size, language or font scale
+      else show();  // no watch any more
+    }
     return n[0];
   }
 

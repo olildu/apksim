@@ -208,12 +208,24 @@ modes_device() {
     -e class dev.apksim.composeapp.CameraTest#theCameraFeaturesFollowTheOption,dev.apksim.composeapp.CameraTest#cameraManagerListsABackAndAFrontCameraOrNone \
     -- --camera off
   python3 scripts/ci-no-skips.py tests/junit-camera-off.xml 2
+  # Inline mocks with a space in the state folder's path, as in a Mac's "Application Support" (JvmAgent's jar is there)
+  mkdir -p "tests/state folder"
+  python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
+    --xml tests/junit-mocks-space.xml -e class dev.apksim.composeapp.MockkTest \
+    -- --jvm "-Djava.io.tmpdir=/work/state folder"
+  python3 scripts/ci-no-skips.py tests/junit-mocks-space.xml 10
   # Simulated microphone
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-mic.xml -e mic synthetic \
     -e class dev.apksim.composeapp.MicrophoneTest,dev.apksim.composeapp.AudioRecordProbeTest#syntheticMicrophoneEndToEndAcceptance \
     -- --mic synthetic
   python3 scripts/ci-no-skips.py tests/junit-mic.xml 10
+  # Enrolled fingerprint
+  python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
+    --xml tests/junit-biometrics.xml -e biometrics enrolled \
+    -e class dev.apksim.composeapp.BiometricsTest#anEnrolledFingerprintMeansASecureLock,dev.apksim.composeapp.BiometricsTest#theConfirmCredentialIntentOfASecureLockCanBeStarted \
+    -- --biometrics enrolled
+  python3 scripts/ci-no-skips.py tests/junit-biometrics.xml 2
   # Device identity & settings
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-identity.xml -e class dev.apksim.composeapp.DeviceIdentityTest,dev.apksim.composeapp.SlotStateTest \

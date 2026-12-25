@@ -1,11 +1,19 @@
 package dev.apksim;
 
+import static org.robolectric.Shadows.shadowOf;
+import static org.robolectric.util.ReflectionHelpers.ClassParameter.from;
+
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.os.Bundle;
+import android.os.Handler;
 import android.service.notification.StatusBarNotification;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.shadows.ShadowPendingIntent;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * Notifications the app posts. Robolectric keeps them in a list nobody looks at; here each new one shows as a
@@ -35,6 +45,8 @@ import org.robolectric.RuntimeEnvironment;
  */
 final class Notifications {
   private final Application app;
+  /** Brings the app back from the home or lock screen; nothing when it is in front (DeviceControls.show). */
+  private final Runnable toFront;
   private final NotificationManager manager;
   private final NotificationPictures pictures;
   private final Map<Notification, Boolean> seen = new IdentityHashMap<>();
@@ -45,8 +57,9 @@ final class Notifications {
   private boolean watched;
   private String watchedSignature = "";
 
-  Notifications(Application app) {
+  Notifications(Application app, Runnable toFront) {
     this.app = app;
+    this.toFront = toFront;
     manager = app.getSystemService(NotificationManager.class);
     pictures = new NotificationPictures(app);
   }
@@ -77,6 +90,8 @@ final class Notifications {
       }
       if (!allowed()) {
         System.err.println("[apksim] notification not shown, POST_NOTIFICATIONS is not granted: " + title(n));
+        // A device drops it, so the app does not find it among its active ones; a foreground service's stays.
+        if ((n.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) manager.cancel(sbn.getTag(), sbn.getId());
         continue;
       }
       System.err.println("[apksim] notification: " + title(n) + " — " + text(n));
@@ -123,7 +138,7 @@ final class Notifications {
         int i = Integer.parseInt(a[3]) - 1;
         if (actions == null || i < 0 || i >= actions.length || actions[i].actionIntent == null) return Answers.failed("no such action");
         try {
-          actions[i].actionIntent.send();
+          send(actions[i].actionIntent);
         } catch (PendingIntent.CanceledException e) {
           return Answers.failed("its intent was cancelled");
         }
@@ -177,11 +192,30 @@ final class Notifications {
     PendingIntent intent = n.contentIntent;
     if (intent == null) return Answers.failed("the notification has no action: " + title(n));
     try {
-      intent.send();
+      send(intent);
     } catch (PendingIntent.CanceledException e) {
       return Answers.failed("its intent was cancelled");
     }
     return "opened: " + title(n);
+  }
+
+  /**
+   * A tap's intent. One that starts an activity of the app brings it back from the home or lock screen, as the started
+   * activity's task comes to the front on a device; a broadcast's or a service's, or another app's activity (a web page
+   * in the browser), leaves the app where it is.
+   */
+  private void send(PendingIntent intent) throws PendingIntent.CanceledException {
+    if (!shadowOf(intent).isActivity()) {
+      intent.send();
+      return;
+    }
+    ResolveInfo to = app.getPackageManager().resolveActivity(shadowOf(intent).getSavedIntent(), 0);
+    if (to != null && app.getPackageName().equals(to.activityInfo.packageName)) toFront.run();
+    // As PendingIntent.send(), but for no result: Robolectric's own passes request code 0, which Host takes for a start
+    // for a result, and so made a second copy of a singleTask activity where the running one gets onNewIntent.
+    ReflectionHelpers.callInstanceMethod(ShadowPendingIntent.class, shadowOf(intent), "send",
+        from(Context.class, app), from(int.class, 0), from(Intent.class, null), from(PendingIntent.OnFinished.class, null),
+        from(Handler.class, null), from(String.class, null), from(Bundle.class, null), from(int.class, -1));
   }
 
   /**

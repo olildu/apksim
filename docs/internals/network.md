@@ -188,6 +188,22 @@ replay connections, replaces the HAR with an in-memory recording, returns to liv
 cached DNS placeholders. Capture stays off unless the recorder or inspector needs it. A session
 restarted later keeps recorded networking only for `replayNetwork=recorded`.
 
+**A debugging proxy (HTTPS).** `--jvm -Dhttps.proxyHost/-Dhttps.proxyPort` (and `http.`) send the JDK's connections
+through Charles or mitmproxy. Only the `--jvm` form is honoured (not `JAVA_TOOL_OPTIONS` or other environment settings).
+`--jvm -Djavax.net.ssl.trustStore=FILE` with `trustStorePassword` replaces the JDK's certificates, so FILE is a copy of
+the JDK's `lib/security/cacerts` with the proxy's CA imported, not the CA alone. The ordinary macOS profile denies
+`~/.config` and the other folders, and the JDK does not fail on an unreadable trust store: it logs "Inaccessible trust
+store" (visible with `-Djavax.net.debug=ssl`) and uses its own cacerts, so every TLS connection fails. The launcher
+therefore allows read of that one file (the last such option) and gives the JVM its real path. It walks the path one
+component at a time, following each link to the file it leads to. The read rule is added only when the real file lies
+under the home folder and outside the folders the profile lets the app write (STATE, a checkout's work/, the output
+options), and no link on the way lies in such a folder or outside the home folder (system links such as `/var` sit in
+`/` and are trusted), so a link an app planted there gets nothing. A file outside the home folder is readable already
+and gets no rule. A refused or missing trust store, or one with a `"` or `\`, prints one line on stderr; `NONE` prints
+nothing. Never a folder; not in a beamed app's profile. Not done: a folder that only an earlier run could write (another `--test-outputs`, another checkout's `work/`) is not known to this run, so a link planted there is not refused. `scripts/check-sandbox-writes.sh` checks it. A warm standby is
+not used for such a launch (the option is not one a standby takes), so its profile is never stale. Not done: the proxy
+for WebKit pages (webview.md).
+
 ## The page proxy
 `net/PageProxy` is the way a WebView's pages reach the network (issue 916), started by the first one that needs it: webview.md "The network" has
 what WebKit is told, and what of it goes round the proxy. WebKit loads pages in processes of its own, outside this JVM and its

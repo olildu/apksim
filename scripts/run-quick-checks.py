@@ -19,6 +19,7 @@ CHECKS = [
     ("Every image check has a CI leg", ["scripts/ci-leg.sh", "--check"]),
     ("What a change makes CI run", ["scripts/ci-changes-check.sh"]),
     ("The Flutter fixture's build in CI", ["scripts/ci-flutter-apk.sh", "--check"]),
+    ("Fork Mac routing", [sys.executable, "scripts/check-fork-routing.py"]),
     ("Self-hosted runner hook check", [sys.executable, "scripts/runner-hook-check.py"]),
     ("Test suites file check", [sys.executable, "scripts/suites-check.py"]),
     ("network tap check", ["scripts/check-net-tap.sh"]),
@@ -44,6 +45,7 @@ CHECKS = [
     ("JVM client check", ["scripts/client-check.sh", "--no-launch"]),
     ("Call-site check", ["scripts/check-call-sites.sh"]),
     ("Compat-table check", ["scripts/check-compat-table.sh"]),
+    ("HWUI patch library check", [sys.executable, "scripts/hwui-patch-check.py"]),
     ("Class-cache siblings check", ["scripts/check-class-cache-siblings.sh"]),
     ("Class-cache hints check", ["scripts/check-class-cache-hints.sh"]),
     # In CI the minified leg checks the APK's profile (scripts/ci-smoke.sh): these do not wait for the minified build.
@@ -59,6 +61,7 @@ CHECKS = [
     ("instrument runners check", ["scripts/check-instrument-runners.sh"]),
     ("Launch selection check", ["scripts/launch-priority-check.sh"]),
     ("serve pacing check", ["scripts/check-pacer.sh"]),
+    ("App times of the window's touches", ["scripts/check-window-times.sh"]),
     ("AChoreographer on displays of other rates", ["scripts/choreographer-check.sh"]),
     ("GitHub issue claims", ["node", "--test", "scripts/issue-claims-check.mjs"]),
     ("Browser frame playout under simulated jitter", ["node", "scripts/playout-check.cjs"]),

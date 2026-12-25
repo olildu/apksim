@@ -201,6 +201,8 @@ app_split_and_overlay() {
 app_manifest_and_late() {
   # What installing gives an app with everything in its manifest (testapks/manifest-fixture).
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/manifest-fixture-check.sh"
+  # --locale and -Dapksim.locale are in effect in the Application's onCreate (testapks/locale-fixture).
+  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/check-launch-locale.sh"
   # A minified app's enum has its primary constructor for kotlin-reflect (testapks/kotlin-reflect-fixture; issue 1162).
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/kotlin-reflect-check.sh"
   # A main thread slow to name the APK (here held on the APK cache's lock) must not leave the app without its manifest:
@@ -216,7 +218,12 @@ app_replaced_class() {
   # The framework's own subclasses of the classes whose shadow apksim replaces (testapks/replaced-class-fixture; issue 898).
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/replaced-class-check.sh"
 }
-run_lanes "first::app_first_checks" "splits::app_split_and_overlay" "manifest::app_manifest_and_late" "replaced::app_replaced_class"
+app_native_activity() {
+  # NativeActivity's framework loader and non-graphics lifecycle (testapks/nativeactivity-fixture; issue 1144).
+  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -e APKSIM_STANDBY=0 -v $OUT:/work $IMAGE" OUTDIR="$OUT" \
+    python3 "$ROOT/scripts/nativeactivity-check.py"
+}
+run_lanes "first::app_first_checks" "splits::app_split_and_overlay" "manifest::app_manifest_and_late" "replaced::app_replaced_class" "nativeactivity::app_native_activity"
 
 # The checks of a running instance, in sessions side by side: each a lane with an instance of its own, driven over its
 # control channel. They mostly wait (for an animation, a timeout, a second of sensor events), so one after another they
@@ -589,6 +596,24 @@ same="$(ticks)"
 echo "Time ticks: $before -> $crossed -> $same"
 [[ "$before" == 'text="ticks: 0"' && "$crossed" == 'text="ticks: 1"' && "$same" == 'text="ticks: 1"' ]] \
   || { echo "the app did not hear one ACTION_TIME_TICK at the minute boundary" >&2; exit 1; }
+drive back 'wait 1000' >/dev/null
+
+# Alarms on the wall clock (RTC): each fires once the app's clock reaches it, a repeating one once for all the times it
+# missed, one set again or cancelled from another context once or never, `settle` waits for one due soon, and `clock`
+# makes later ones due, earliest first (the test app's apksim://alarms counts them). Robolectric posted them decades
+# ahead, so an app's reminders never came.
+alarms_fired() { drive nodes | grep -oE 'elapsed: [0-9]+ soon: [^"]*'; }
+drive 'clock 2026-01-01T09:00:00Z' 'open apksim://alarms' 'wait 4000' >/dev/null
+soon="$(alarms_fired)"
+drive 'clock 2026-01-01T09:09:59Z' 'settle 15000 200 10000' >/dev/null
+settled="$(alarms_fired)"
+drive 'clock 2026-01-01T10:45:00Z' 'wait 1500' >/dev/null
+later="$(alarms_fired)"
+echo "Alarms: $soon -> $settled -> $later"
+[[ "$soon" == 'elapsed: 1 soon: 1 repeat: 1 epoch: 1 cancelled: 0 order:' \
+  && "$settled" == 'elapsed: 1 soon: 1 repeat: 1 epoch: 1 cancelled: 0 order: 10' \
+  && "$later" == 'elapsed: 1 soon: 1 repeat: 2 epoch: 2 cancelled: 0 order: 10 20 30 40' ]] \
+  || { echo "alarms set for a time of day did not fire once, in order, when the clock reached them" >&2; exit 1; }
 drive back 'wait 1000' >/dev/null
 
 # Sensors (Sensors.java, the test app's apksim://sensors): the device lists an emulator's sensors, each registered
@@ -1074,6 +1099,7 @@ if [[ -f "$wear" || "${SMOKE_WEAR:-}" == required ]]; then  # CI: a lost artifac
   if [[ -f "$ROOT/runtime/src/main/java/com/google/wear/services/ambient/AmbientManager.java" ]]; then
     WEAR_MODERN=1 "$ROOT/scripts/wear-check.sh" "$wear" "$OUT/wear-modern" "$IMAGE"
   fi
+  "$ROOT/scripts/wear-home-check.sh" "$wear" "$OUT/wear-home" "$IMAGE"
   "$ROOT/scripts/health-services-check.sh" "$wear" "$OUT/health-services" "$IMAGE"
   # CI's minified job puts the tile host beside the fixture; in a checkout it is where build-tile-host.sh left it.
   tiles="$ROOT/testapks/wearapp/build/outputs/apk/wear-tile-host.apk"

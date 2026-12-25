@@ -86,6 +86,26 @@ if [[ -n "$samples" ]]; then
   drive 'settle 5000 300' 'swipe 100 227 400 227' 'settle 5000 300' 'tap-text End'
   shows 'Workout complete' 1.2 bpm
   stop
+  # In the background: a listener service of the app is told the heart rate, and goals for the day.
+  launch PassiveData "$samples/PassiveDataCompose/app/build/outputs/apk/debug/app-debug.apk" --permissions grant
+  shows 'Last measurement'
+  drive 'tap-text Heart rate' 'wait 1000' 'sensor heart-rate 91'
+  shows 91
+  drive 'sensor heart-rate 117'
+  shows 117
+  drive 'tap-text Heart rate' 'wait 1000' 'sensor heart-rate 64'
+  never 'text="64"'
+  stop
+
+  launch PassiveGoals "$samples/PassiveGoalsCompose/app/build/outputs/apk/debug/app-debug.apk" --permissions grant
+  shows 'Keep going!' 'Waiting!'
+  drive 'tap-text Goals' 'wait 1000' 'sensor steps +9000' 'whs floors 2'
+  never 'Great!'
+  shows 'Waiting!'
+  drive 'sensor steps +1000' 'whs floors 1'
+  shows 'Great!'
+  never 'Waiting!'
+  stop
   echo "health-services-check: Google's samples passed"
   exit 0
 fi
@@ -118,15 +138,23 @@ drive 'sensor heart-rate off'
 shows 'availability HeartRate ACQUIRING'
 drive 'sensor heart-rate 80'
 shows 'reading 2: 80.0'
+drive 'whs heart-rate off-body' 'sensor heart-rate 81'
+shows 'availability HeartRate UNAVAILABLE_DEVICE_OFF_BODY' 'reading 2: 80.0'
+drive 'whs heart-rate auto'
+shows 'availability HeartRate AVAILABLE' 'reading 3: 81.0'
 drive 'tap-text Stop'
 shows 'registered no'
 drive 'sensor heart-rate 90'
-never 'reading 3'
+never 'reading 4'
+drive 'tap-text Start'
+shows 'reading 4: 90.0'
+drive 'permission revoke android.permission.health.READ_HEART_RATE' 'sensor heart-rate 91'
+never 'reading 5'
 stop
 
 # ExerciseClient: a walk
 launch exercise "$apk" --activity .ExerciseActivity
-shows 'can 9 types, goals 4'
+shows 'can 25 types, goals 6, exercises 22'
 drive 'tap-text End'
 shows 'said End HealthServicesException No exercise is in progress'
 drive 'tap-text Start'
@@ -148,18 +176,55 @@ drive 'tap-text Goal'
 shows 'said Goal ok'
 drive 'whs calories 55'
 shows '55 kcal' 'Steps 100, Calories 50.0'
+shows 'fast null, null, null, null, null' 'climbed 0 m, 0 down, 0 floors'
+drive 'whs speed 2.5' 'whs cadence 160' 'whs elevation 40' 'whs elevation 52' 'whs elevation 47' 'whs floors 3'
+shows 'fast 2.5, 400000.0, 160, 47.0, 2.5' 'climbed 12 m, 5 down, 3 floors'
+drive 'whs speed 0'
+shows 'fast 0.0, null, 160, 47.0, 2.5'
 drive 'tap-text Pause'
 shows 'state USER_PAUSED'
 drive 'sensor steps +9' 'location 51.6 -0.12' 'tap-text Resume'
 shows 'state ACTIVE' 'steps 110 of 110' 'walked 1256 m'
+drive 'whs auto-pause' | grep -q 'error: the app did not turn auto-pause on' || fail "auto-paused an exercise that does not ask for it"
+drive 'tap-text Auto'
+shows 'said Auto ok'
+drive 'whs auto-pause'
+shows 'state AUTO_PAUSED'
+drive 'sensor steps +9' 'whs auto-resume'
+shows 'state ACTIVE' 'steps 110 of 110'
+drive 'whs gps no-gnss' 'location 51.6005 -0.12'
+shows 'gps NO_GNSS' 'walked 1256 m'
+drive 'whs gps tethered' 'location 51.601 -0.12'  # 56 m on from where it has a place again
+shows 'gps ACQUIRED_TETHERED' 'walked 1311 m'
 drive 'whs distance 800'  # the second kilometre, counted from the first milestone
-shows 'walked 2056 m' 'Calories 50.0, milestone 1000.0 after 85'
+shows 'walked 2111 m' 'Calories 50.0, milestone 1000.0 after 91'
 drive 'settle 5000 300' | grep -q -- '-> settled in' || fail "an exercise in progress kept the screen from settling"
+# A track's elevations: 100 m throughout.
+cat >"$out/flat.gpx" <<'GPX'
+<gpx><trk><trkseg><trkpt lat="51.7" lon="-0.12"><ele>100</ele><time>2027-03-01T10:00:00Z</time></trkpt>
+<trkpt lat="51.71" lon="-0.12"><ele>100.0</ele><time>2027-03-01T10:10:00Z</time></trkpt></trkseg></trk></gpx>
+GPX
+if [[ -n "$image" ]]; then drive 'location gpx /work/flat.gpx'; else drive "location gpx $out/flat.gpx"; fi
+shows ', 160, 100.0, 2.5' 'climbed 65 m, 5 down'
+# Without a place there is no elevation, and what was climbed meanwhile does not count, over a pause too.
+sed 's/>100[.0]*</>300</' "$out/flat.gpx" >"$out/high.gpx"
+drive 'whs gps no-gnss'
+shows ', 160, null, 2.5'
+if [[ -n "$image" ]]; then high=/work/high.gpx; else high="$out/high.gpx"; fi
+drive 'tap-text Pause' 'wait 300' 'tap-text Resume' "location gpx $high" 'whs gps tethered'
+shows ', 160, 300.0, 2.5' 'climbed 65 m, 5 down'
 drive 'tap-text End'
 shows 'state ENDED 4' 'steps 110 of 110'
 drive 'sensor steps +9'
 never 'steps 119'
-drive 'whs distance 5' | grep -q 'error: no exercise is active' || fail "whs distance without an exercise did not say so"
+drive 'whs lacks floors gps yoga' recreate
+shows 'can 22 types, goals 5, exercises 21'
+drive 'tap-text Start'
+shows 'said Start HealthServicesException Location is not supported on this device'
+drive 'whs lacks nothing' 'tap-text Start'
+shows 'state ACTIVE' 'steps 0 of 0'
+drive 'permission revoke android.permission.ACTIVITY_RECOGNITION'
+shows 'state ENDED 1'
 stop
 
 # the launch's steps, back after a reset, are not walked
@@ -172,5 +237,51 @@ shows 'steps 7 of 7'
 # while the device is a phone nothing counts, and as a watch again it does
 drive 'device phone' 'sensor steps +9' 'device watch' 'sensor steps +1'
 shows 'of 8'
+stop
+
+# PassiveMonitoringClient: a callback, and a service of the app with a goal for the day
+launch passive "$apk" --activity .PassiveActivity
+shows 'can 9 types, goals 4, events 1, states 3'
+drive 'tap-text Listen'
+shows 'callback SecurityException Missing permissions: android.permission.health.READ_HEART_RATE'
+for p in health.READ_HEART_RATE ACTIVITY_RECOGNITION; do drive "permission grant android.permission.$p"; done
+drive 'tap-text Unknown'
+shows 'callback HealthServicesException VO2 Max is not supported on this device'
+drive 'clock 2027-03-01T10:00:00Z' 'sensor heart-rate 71' 'tap-text Listen'
+shows 'callback registered' 'heart 71' 'doing USER_ACTIVITY_PASSIVE'
+drive 'whs asleep' 'whs fall'
+shows 'doing USER_ACTIVITY_ASLEEP' 'falls 1'
+drive 'whs awake'
+shows 'doing USER_ACTIVITY_PASSIVE'
+drive 'sensor steps +300' 'whs distance 250' 'sensor heart-rate 74'
+shows 'steps +300' 'walked 250 m today' 'heart 74'
+drive 'tap-text Serve'
+shows 'said Serve ok' 'service 300 steps today'
+drive 'sensor steps +650'
+shows 'steps +650' 'service 950 steps today'
+never 'goal 1'
+drive 'sensor steps +50'
+shows 'service 1000 steps today' 'goal 1: Daily Steps 1000'
+drive 'sensor steps +500' 'tap-text Flush'
+shows 'service 1500 steps today' 'said Flush ok'
+never 'goal 2'
+drive 'clock 2027-03-02T08:00:00Z' 'sensor steps +400' 'whs distance 10'  # the next day starts from nothing
+shows 'service 400 steps today' 'walked 10 m today'
+drive 'sensor steps +700'
+shows 'goal 2: Daily Steps 1000'
+drive 'tap-text Clear'
+shows 'said Clear ok'
+drive 'sensor steps +5'
+shows 'steps +5' 'service 1100 steps today'
+drive 'tap-text Quiet'
+shows 'said Quiet ok'
+drive 'sensor steps +6'
+never 'steps +6'
+drive 'tap-text Listen' 'tap-text Serve'
+shows 'callback registered' 'service 1111 steps today'
+drive 'permission revoke android.permission.ACTIVITY_RECOGNITION'
+shows 'callback permission lost' 'service permission lost'
+drive 'permission grant android.permission.ACTIVITY_RECOGNITION' 'sensor steps +7'
+never 'steps +7'
 stop
 echo "health-services-check: passed"

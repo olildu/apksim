@@ -124,7 +124,7 @@ quiet for QUIET_MS of real time:
   HORIZON_MS counts as quiet until then, like a message due later;
 - no input queued (a `tap` or `type` queues events that the loop delivers 8 ms apart);
 - the main looper has nothing due now, and nothing due within HORIZON_MS of simulated time (a delayed message later
-  than that, such as a 5 s auto-dismiss, does not hold it up). Some messages that never draw are skipped:
+  than that, such as a 5 s auto-dismiss, does not hold it up), and no alarm set for a time of day is due within it. Some messages that never draw are skipped:
   ViewRootImpl's MSG_TOUCH_BOOST_TIMEOUT and MSG_CHECK_INVALIDATION_IDLE (frame-rate bookkeeping that reposts itself
   for a few seconds after touches and drawing) and AnimationHandler's pauser (a second after a window goes, every
   `restart`), a sensor's tick, and a focused View EditText's caret blink (`Editor$Blink`, every 500 ms). Without the skips

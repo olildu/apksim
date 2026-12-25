@@ -8,6 +8,7 @@ import android.app.Activity;
 import android.app.UiAutomation;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -43,8 +44,9 @@ import org.robolectric.util.ReflectionHelpers;
  * {@link AccessibilityNodeInfo#setQueryFromAppProcessEnabled} (API 34), so getChild, getParent, refresh and
  * performAction go through the framework's own AccessibilityInteractionController to the views and virtual nodes
  * (Compose semantics, with testTagsAsResourceId as resource ids), exactly what a service would read. Robolectric's
- * ShadowUiAutomation keeps input injection (taps and gestures reach the windows) and takeScreenshot; rotation
- * delivers a configuration change to the activities as a device does, kept or recreated by their configChanges.
+ * ShadowUiAutomation keeps input injection (taps and gestures reach the windows); takeScreenshot answers with the
+ * screen apksim shows in a running instance; rotation delivers a configuration change to the activities as a device
+ * does, kept or recreated by their configChanges.
  *
  * Shell commands run apksim's adb shell in this process ({@link #executeShellCommand}).
  *
@@ -573,6 +575,22 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     return new ParcelFileDescriptor[] {executeShellCommand(command), sink(), output(new byte[0])};
   }
 
+  /**
+   * A running instance answers with the screen apksim shows. Robolectric's own screenshot composes the windows itself:
+   * it draws the dialog of a stopped activity (apksim hides it), leaves out the dim behind a dialog, and its redraw
+   * clears the dirty flag so apksim can skip a frame it owed. A test run has no Host and keeps Robolectric's.
+   * Taken on the main thread, as every other call here is: Maestro's driver asks on a gRPC thread, and Robolectric
+   * reads the started activities through the activity monitor, which refuses to be asked off it.
+   */
+  @Implementation
+  @Override
+  protected Bitmap takeScreenshot() throws Exception {
+    return onMain(() -> {
+      Bitmap shown = TestActivities.testRun() ? null : Host.runningScreen();
+      return shown != null ? shown : super.takeScreenshot();
+    });
+  }
+
   /** Robolectric grants here without going through {@code shadowOf(app)}; telephony flags follow the grant (issue 955). */
   @Implementation
   @Override
@@ -588,6 +606,7 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   @Implementation
   protected void revokeRuntimePermission(String packageName, String permission) {
     org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(permission);
+    SystemFeatures.permissionLost();
   }
 
   private static ParcelFileDescriptor output(byte[] bytes) {
@@ -614,8 +633,8 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
 
   /**
    * In a running instance, injected events go through the Host's input queue, as the window's and `adb shell input`'s
-   * do, so they reach the window the Host would pick and pass its gesture tracking. One finger: the Host's second contact
-   * (`touch second-down`) stays where it went down, and two injected fingers move. Keys on their down.
+   * do, so they reach the window the Host would pick and pass its gesture tracking. Any number of fingers; the first
+   * one's lift waits for the others' ({@link #held}). Keys on their down.
    */
   @Implementation
   @Override
@@ -660,6 +679,13 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     }
     if (event instanceof android.view.MotionEvent m) {
       int masked = m.getActionMasked();
+      if (m.getPointerCount() > 1) return fingers(m, sync);
+      if (masked == android.view.MotionEvent.ACTION_DOWN) {
+        releaseHeld(sync);  // a new touch: the one before it never ended
+        firstFinger = m.getPointerId(0);
+      } else if (firstFinger == LIFTED && masked != android.view.MotionEvent.ACTION_CANCEL) return dropped(event, ID_AGAIN);
+      else if (held != null) return lastFinger(m, sync);
+      if (masked == android.view.MotionEvent.ACTION_UP || masked == android.view.MotionEvent.ACTION_CANCEL) firstFinger = NONE;
       String action = masked == android.view.MotionEvent.ACTION_DOWN ? "down"
           : masked == android.view.MotionEvent.ACTION_MOVE ? "move"
           : masked == android.view.MotionEvent.ACTION_UP ? "up"
@@ -701,9 +727,96 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     return injectInputEvent(event, sync);
   }
 
-  /** Why a motion event other than one finger's touch is not delivered. A reason each: dropped() says each once. */
+  /** The pointer id of the first finger of the injected touch going on. NONE: there is none. LIFTED: it was cancelled. */
+  private static volatile int firstFinger = -1;
+  private static final int NONE = -1, LIFTED = -2;
+  /**
+   * Where the first finger was when it lifted with others still down, as when UiObject2.pinchOpen's two lift together;
+   * null otherwise. The Host's first contact cannot lift alone, so its lift waits for the last other finger's: the app
+   * gets that one's POINTER_UP, then the first one's UP, as if they had lifted in that order.
+   */
+  private static volatile float[] held;
+  private static final String ID_AGAIN = "a further finger took the lifted first one's pointer id: the touch was cancelled";
+
+  /** Cancels a touch whose first finger's lift is held, so that nothing stays down when the rest of it never comes. */
+  static void releaseHeld(boolean sync) {
+    float[] at = held;
+    if (at == null) return;
+    held = null;
+    firstFinger = NONE;
+    live(sync, "touch", "cancel", String.valueOf(at[0]), String.valueOf(at[1]));
+  }
+
+  /** An event of one finger while the first one's lift is held: that of the only other finger still down. */
+  private static boolean lastFinger(android.view.MotionEvent m, boolean sync) {
+    int masked = m.getActionMasked();
+    if (m.getPointerId(0) == firstFinger) return idAgain(m, sync);
+    String x = String.valueOf(held[0]), y = String.valueOf(held[1]);
+    if (masked == android.view.MotionEvent.ACTION_MOVE) {
+      return live(sync, "touch", "move", x, y, further(m, 0), String.valueOf(m.getRawX()), String.valueOf(m.getRawY()));
+    }
+    if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+      releaseHeld(sync);
+      return true;
+    }
+    if (masked != android.view.MotionEvent.ACTION_UP) return dropped(m, undelivered(masked));
+    boolean lifted = live(sync, "touch", "second-up", String.valueOf(m.getRawX()), String.valueOf(m.getRawY()), further(m, 0));
+    held = null;
+    firstFinger = NONE;
+    return live(sync, "touch", "up", x, y) && lifted;
+  }
+
+  /** The Host still has the lifted first finger down, so it cannot take another with its id. */
+  private static boolean idAgain(android.view.MotionEvent m, boolean sync) {
+    releaseHeld(sync);
+    firstFinger = LIFTED;
+    return dropped(m, ID_AGAIN);
+  }
+
+  /** An event of several fingers, as the Host's `touch` command has it: the first finger is its 0, whatever id it came with. */
+  private static boolean fingers(android.view.MotionEvent m, boolean sync) {
+    int masked = m.getActionMasked(), first = m.findPointerIndex(firstFinger);
+    float[] at = held;
+    if (firstFinger == LIFTED) return dropped(m, ID_AGAIN);
+    if (at != null && first >= 0) return idAgain(m, sync);
+    if (at == null && (firstFinger == NONE || first < 0)) return dropped(m, "a further finger with no first one down");
+    String x = String.valueOf(at != null ? at[0] : m.getRawX(first)), y = String.valueOf(at != null ? at[1] : m.getRawY(first));
+    if (masked == android.view.MotionEvent.ACTION_POINTER_DOWN || masked == android.view.MotionEvent.ACTION_POINTER_UP) {
+      int i = m.getActionIndex();
+      if (i == first) {  // its lift: the Host gets where the fingers are now, and the lift later
+        held = new float[] {m.getRawX(first), m.getRawY(first)};
+        return move(m, sync, first, x, y);
+      }
+      return live(sync, "touch", masked == android.view.MotionEvent.ACTION_POINTER_DOWN ? "second-down" : "second-up",
+          String.valueOf(m.getRawX(i)), String.valueOf(m.getRawY(i)), further(m, i));
+    }
+    if (masked == android.view.MotionEvent.ACTION_MOVE) return move(m, sync, first, x, y);
+    if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+      held = null;
+      firstFinger = NONE;
+      return live(sync, "touch", "cancel", x, y);
+    }
+    return dropped(m, undelivered(masked));
+  }
+
+  /** All of an event's fingers as one `touch move`; {@code first}: the first one's index in it, -1 when it has lifted. */
+  private static boolean move(android.view.MotionEvent m, boolean sync, int first, String x, String y) {
+    List<String> c = new ArrayList<>(List.of("touch", "move", x, y));
+    for (int p = 0; p < m.getPointerCount(); p++) {
+      if (p != first) c.addAll(List.of(further(m, p), String.valueOf(m.getRawX(p)), String.valueOf(m.getRawY(p))));
+    }
+    return live(sync, c.toArray(new String[0]));
+  }
+
+  /** A further finger's id for the Host, whose first finger is 0: that id is swapped with the first one's. */
+  private static String further(android.view.MotionEvent m, int index) {
+    int id = m.getPointerId(index);
+    return String.valueOf(id == 0 ? firstFinger : id);
+  }
+
+  /** Why a motion event that is no touch is not delivered. A reason each: dropped() says each once. */
   private static String undelivered(int action) {
-    if (action == android.view.MotionEvent.ACTION_POINTER_DOWN || action == android.view.MotionEvent.ACTION_POINTER_UP) return "a second finger: only the first is";
+    if (action == android.view.MotionEvent.ACTION_POINTER_DOWN || action == android.view.MotionEvent.ACTION_POINTER_UP) return "a further finger with no first one down";
     if (action == android.view.MotionEvent.ACTION_HOVER_ENTER || action == android.view.MotionEvent.ACTION_HOVER_MOVE
         || action == android.view.MotionEvent.ACTION_HOVER_EXIT) return "hover";
     if (action == android.view.MotionEvent.ACTION_SCROLL) return "scroll";

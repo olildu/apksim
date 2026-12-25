@@ -44,6 +44,11 @@
          (apksim://crossapp). -->
     <queries>
         <package android:name="dev.apksim.peer" />
+        <!-- A browser, as the libraries that look for one ask for it (BrowserDiscoveryTest). -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
     </queries>
 
     <application
@@ -253,6 +258,15 @@
                 <data android:scheme="apksim" android:host="edittext" />
             </intent-filter>
         </activity>
+        <!-- apksim://touches: a pad that writes down the touches it receives, for injected multi-finger gestures. -->
+        <activity android:name=".TouchesActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="apksim" android:host="touches" />
+            </intent-filter>
+        </activity>
         <!-- apksim://frame-order: what runs first, a frame's drawing or a message posted in the frame (issue 1079). -->
         <activity android:name=".FrameOrderActivity" android:exported="true">
             <intent-filter>
@@ -387,6 +401,15 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="apksim" android:host="timezone" />
+            </intent-filter>
+        </activity>
+        <!-- apksim://alarms: alarms on the elapsedRealtime clock and on the wall clock, and how often each has fired. -->
+        <activity android:name=".AlarmsActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="apksim" android:host="alarms" />
             </intent-filter>
         </activity>
         <!-- apksim://fold: the fold as Jetpack WindowManager reports it (the pixel-10-pro-fold device, `fold`). -->

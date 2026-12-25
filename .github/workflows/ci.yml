@@ -190,7 +190,7 @@ jobs:
           name: minified
           path: testapks/composeapp/app/build/outputs/apk/minified
           retention-days: 1
-      # The Wear Compose fixture (scripts/wear-check.sh, health-services-check.sh, wear-tile-check.sh), a build of its own:
+      # The Wear Compose fixture (scripts/wear-check.sh, wear-home-check.sh, health-services-check.sh, wear-tile-check.sh), a build of its own:
       # here, as only the leg that waits for this job reads it. Beside it, in its artifact, the tile host that draws its
       # tiles (wear-tile-host/), which the image does not ship. Whole from the cache, as the other test apps.
       - name: The Wear Compose fixture, from the cache
@@ -806,26 +806,60 @@ jobs:
           echo "build-arm64: $BUILD, linux-arm64: $LEGS"
           test "$BUILD" = success && test "$LEGS" = success
 
+  # The Mac publishes a one-job reservation after checking the reviewed head. Give it a minute
+  # to see this run. A missing reservation, including when the Mac is offline, means GitHub.
+  route-mac-native:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: read
+    outputs:
+      runner: ${{ steps.route.outputs.runner }}
+      attempt: ${{ steps.route.outputs.attempt }}
+    steps:
+      - id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.number }}
+        run: |
+          key="mac-native-$PR-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for i in {1..7}; do
+            value=$(timeout 5 gh api "repos/$GITHUB_REPOSITORY/labels/$key" --jq .description 2>/dev/null) || value=
+            if [[ "$value" =~ ^"$HEAD_SHA"-(reviewed-[0-9a-f]{32})$ ]]; then
+              echo "runner=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+              echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$i" != 7 ]]; then sleep 10; fi
+          done
+          echo "No matching reservation for $key. Using GitHub’s Mac."
+
   # The Mac's ELF loader and bionic shim (native/) on the fixture libraries of the test app: NativeLoaderTest and
   # NativeBitmapTest, which the `suites` leg runs on Linux's shim only, and a native stack overflow's report
   # (scripts/native-loader-check.sh). Separate from startup-gate so it cannot disturb the timings.
   # Built as release.yml's `package` job does: no Android SDK in sight,
   # so setup.sh builds no test app; the APKs are `build`'s. Not a required check.
   mac-native:
-    needs: [changes, build, linux-smoke]
+    needs: [changes, build, linux-smoke, route-mac-native]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && needs.changes.outputs.loader != 'false' && needs.build.result == 'success' && (github.event_name != 'pull_request' || needs.linux-smoke.result == 'success') }}
     # A turn begins before there is a Mac: a job that a reservation (below) sends to a Mac that has gone would keep the
     # others waiting for up to a day, so one with a reservation takes no turn.
     concurrency:
       group: >-
-        advisory-mac-native-${{ vars[format('MAC_NATIVE_{0}_{1}_{2}', github.event.pull_request.head.sha,
-                                            github.run_attempt == '1' && 'NEW' || github.run_id, github.run_attempt)] &&
+        advisory-mac-native-${{ ((needs.route-mac-native.outputs.attempt == github.run_attempt &&
+                                  needs.route-mac-native.outputs.runner) ||
+                                 vars[format('MAC_NATIVE_{0}_{1}_{2}', github.event.pull_request.head.sha,
+                                            github.run_attempt == '1' && 'NEW' || github.run_id, github.run_attempt)]) &&
                                 github.run_id || github.event_name }}
       queue: max
     # An operator can reserve one job on a disposable Mac for a reviewed PR head and attempt.
     # The runner must check the approval independently, before checkout (docs/startup-gate.md).
     runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork &&
+          needs.route-mac-native.outputs.attempt == github.run_attempt && needs.route-mac-native.outputs.runner ||
+          github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
           vars[format('MAC_NATIVE_{0}_{1}_{2}', github.event.pull_request.head.sha,
                       github.run_attempt == '1' && 'NEW' || github.run_id, github.run_attempt)] || 'macos-15' }}
     timeout-minutes: 40
@@ -857,8 +891,14 @@ jobs:
           path: testapks/composeapp
       - name: Hidden simulator windows and menu handoff
         run: python3 scripts/canvas-check.py testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk
+      - name: Local service plugins and per-test teardown
+        run: scripts/service-plugin-check.sh
       - name: Native loader check
         run: scripts/native-loader-check.sh
+      - name: NativeActivity fixture
+        env:
+          APKSIM_STANDBY: '0'
+        run: python3 scripts/nativeactivity-check.py
       # AudioToolbox's and VideoToolbox's halves of what the image's suite checks of libavcodec's and OpenH264's, and
       # libexpatparser over macOS's Expat, which the image's suite checks over Ubuntu's.
       - name: MediaCodec's encoders, Opus and the SAX parser on the Mac's libraries

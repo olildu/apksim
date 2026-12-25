@@ -202,6 +202,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `simwindow.m`: Cocoa window and IOSurface present, input queue, Cmd+V paste, `wshot` self-capture.
 - `threadqos.c`: the main, drawing and VM threads' priority, with a window or headless (`ThreadQos`, launch.md
   "Launches on a busy machine").
+- `hwuipatch.c`: two methods of the HWUI that Robolectric ships, replaced in their vtables (`HwuiPatch`, rendering.md
+  "What HWUI's CPU pipeline drew again").
 - `elfloader.c`, `bionic*.c`, `jnibridge.c`: the Android ELF loader, bionic→libSystem shim, and a JNI table wrapper
   for the AAPCS-vs-Apple varargs difference (chosen by caller address).
 - `bionic.c` also has `timerfd_create`/`timerfd_settime` (Mac only, Linux has glibc's: a pipe fed by a thread per
@@ -577,11 +579,36 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     A refresh rate callback is called once, as the display has one mode. Checked by three `NativeLoaderTest`s (`choreographer` in `loaderfixture.c`: a native
     thread, the main thread, a HandlerThread), `native-pace-check.py` and `flutter-check.py`; not compared with a device. Not done: `ASurfaceControl` and
     choosing among timelines. Java's own `Choreographer` on a HandlerThread in a test run is untouched, and runs unpaced there.
+- `nativeactivity.c` (Mac and Linux): `android.app.NativeActivity`'s framework natives via `ShadowSimNativeActivity`
+  and `NativeActivityBridge`. `loadNativeCode` loads the path `findLibrary` returns through `ElfLoader.loadFile`
+  (the app's own space, its module handle now returned by the loader) and calls `elf_find_in_group` for the
+  metadata-selected entry point (default `ANativeActivity_onCreate`) in that module and its DT_NEEDED group. The
+  framework's `classLoader`/`ldLibraryPath` arguments are not used: the library is loaded in the app's own
+  class-loader space, so a library or NativeActivity subclass from another loader is not covered.
+  `ElfLoader.loadFile` runs `JNI_OnLoad` here inside `super.onCreate`, where a device's framework `loadNativeCode`
+  only opens the library and looks up the entry point. The native side fills an `ANativeActivity` (AOSP layout:
+  callback table, VM/env, global ref to the activity, owned
+  internal/external/OBB paths, SDK, `AAssetManager_fromJava`) and calls the entry point with the saved state.
+  Lifecycle natives call the app's callback
+  pointers; `onSaveInstanceState` copies the returned buffer into a `byte[]` and frees it; content rect passes an
+  `ARect`; `unloadNativeCode` calls `onDestroy`, deletes the refs and frees the state (libraries are never dlclosed);
+  `getDlError` returns and clears the thread-local error, and Java-side loader errors are kept in the shadow field.
+  Surface and input-queue natives are no-ops: the activity is never handed an `ANativeWindow` or `AInputQueue`
+  (once per run `loadNativeCode` names that missing window through `KnownGaps.note`); native EGL/GLES and
+  `ANativeWindow_*` exist for an APK's own code on Apple Silicon and in the Linux image (nativegl.c), while
+  `AConfiguration_*`, the `ANativeActivity_*` helpers and Vulkan remain missing, so a winit/Vulkan NativeActivity
+  still draws nothing. Fixture `testapks/nativeactivity-fixture` and `scripts/nativeactivity-check.py` check load, create,
+  the main lifecycle, focus, content-rect, configuration, low-memory, saved state across a recreate, and the
+  `getDlError` message (issue 1144). `apksim compat` reports enabled NativeActivity activities and aliases
+  targeting one as a partial `native-activity` finding (a launcher one is worded as such), with the limits above.
 - JNA and libffi (PR 830; an app using JNA with Rust UniFFI and SQLCipher reaches its welcome screen): JNA picks its
   library from `System.getProperty`, so the translator sends app code's calls of it from `com.sun.jna.*` classes to
   `AppProperties` (`os.name` Linux, `os.arch` aarch64 or x86_64 for the APK's ABI, `java.vm.name` Dalvik, and others
   as a device reports them), and `Platform.isAndroid()` loads the APK's `libjnidispatch.so`; other app code
-  (Objenesis, Mockito) keeps the host's values. `ElfLoader`'s demangling finds an overload's `__` separator from the
+  (Objenesis, Mockito) keeps the host's values, but for `java.runtime.name`: that is `Android Runtime` for all app code
+  other than Byte Buddy, Mockito and Objenesis (`getHostProperty`). libGDX tells Android by it, and looked for the
+  desktop's `libgdxarm64.dylib` instead of the APK's `libgdx.so`; R8 renames its classes, so its package cannot be
+  listed. `os.name` stays the Mac's for them. `ElfLoader`'s demangling finds an overload's `__` separator from the
   right and skips `__0`/`__1`/`__2` (a method name starting with an escaped character:
   `Java_com_sun_jna_Native__1getPointer` is `Native._getPointer`). On the Mac, `bionic.c`'s `mmap` answers a refused
   RWX anonymous mapping with EACCES (macOS gives EINVAL/ENOMEM; libffi falls back to dual-mapped closures only on
@@ -844,8 +871,7 @@ native code (issues 899 and 1010), which makes its context and draws into a view
   window frames in a TextureView, an odd fixed size, alpha 0 in an opaque view, software buffers (RGBA and RGBX), a render thread, two users of the display, what the last one leaves, Java's window as native code ends it, a picture still being read, a pending exception of the app's, one window for one Surface (its size and format, two EGL surfaces on it, four threads), 200 surfaces destroyed during a swap, the display ended during a swap 100 times, a window asked for with four samples, multisampled and invalidated framebuffers (they failed before `msaaresolve.c` with the emulator's ANGLE). `scripts/native-gl-check.py` (by hand): the test app's
   `apksim://nativegl` in a running instance, its pixels, 120 frames a second, a rotation, back and again, and a view that native code and a Canvas draw in one turn. `native-stubs-check.py` has the stubs' side.
 - *Not done*: multisampling on Linux (a multisampled renderbuffer behind the window's surface would do). Java's EGL14 there still hands out Mesa's multisampled pbuffer configs. The frame is read back on the thread that swaps, and on a Mac there is one lock for all contexts, so an engine's IO thread waits for its raster thread. Android's native fences, window colour spaces. A pbuffer's EGL_WIDTH is 0 until something is drawn into it
-  (ANGLE's; a window's is right). Frames for an ImageReader's Surface, a lone SurfaceTexture's (media.md "Video") and an encoder's arrive, with `eglPresentationTimeANDROID`'s time (media.md "Encoders"; `MediaCodecsTest`). Java's EGL14 in a plain launch is still a stand-in beside a real native EGL
-  unless `--gles on`. Not compared with a device.
+  (ANGLE's; a window's is right). Frames for an ImageReader's Surface, a lone SurfaceTexture's (media.md "Video") and an encoder's arrive, with `eglPresentationTimeANDROID`'s time (media.md "Encoders"; `MediaCodecsTest`). If Java chose stand-in handles before the first native GL import, use `--gles on` from launch (rendering.md "GLES (offscreen)"). Not compared with a device.
 
 ## External textures
 How a device's engine shows a camera, a video or an Android view: the producer's buffer is a texture of the target `GL_TEXTURE_EXTERNAL_OES`, sampled

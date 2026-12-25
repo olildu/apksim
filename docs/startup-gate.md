@@ -181,7 +181,7 @@ cache's written pages as `mapped file`).
 
 ### One reviewed pull request job
 
-For an occasional Mac, leave `STARTUP_GATE_RUNNER` and `PACKAGE_RUNNER` unset. Review the exact head commit's diff against `main`,
+For a same-repository PR on an occasional Mac, leave `STARTUP_GATE_RUNNER` and `PACKAGE_RUNNER` unset. Review the exact head commit's diff against `main`,
 including the workflow. GitHub runs the workflow and checks out the merge of that head with the base for the
 PR event. The reservation below is the operator's approval to run one job on the Mac. It is separate from
 GitHub's workflow approvals and PR reviews.
@@ -202,12 +202,49 @@ The first attempt has no run ID when reserved. While the variable exists, anothe
 head SHA can match it, including a reopened PR. A stale variable can leave a job waiting for a runner that
 has already gone away. A new SHA or a different attempt needs its own reservation.
 
-Only same-repository pull requests qualify. Because a PR can change the routing, install a trusted job-started
+These variables only route same-repository pull requests. Because a PR can change the routing, install a trusted job-started
 hook outside the checkout. Before any step, check the PR event, both repositories, head and base branches,
 workflow, job, head SHA, attempt and expiry against the local approval. For retries also pin the run ID.
 Reject mismatches by stopping the worker as in `scripts/runner-job-started.sh`. That script alone is for the
 persistent setting and does not check an individual approval. Keep the host's files, credentials and clipboard
 out of the guest.
+
+### Reviewed fork jobs
+
+After reviewing the full head SHA against `main`, including workflows, actions and build scripts, record
+the decision on the Mac before releasing held CI runs. The Mac can also recognize the repository owner's
+current approving review of that exact commit. A push needs a new review. Permission to run workflows
+on GitHub, a familiar contributor and the `outside-approval` status alone do not authorize a Mac job.
+
+The Mac watches for the three routing jobs below. On the first attempt and on retries it can reserve
+a separate runner for each job of a reviewed head. A routing job gives it a minute to respond, in
+parallel with the build or change detection. Without a matching reservation the job uses GitHub's
+Mac. Already queued jobs keep their runner selection. A rerun uses the workflow from the original run,
+so an older workflow needs a fresh PR event to pick up these changes.
+
+The reservation is a temporary, public repository label, unattached to any issue or PR. Its name is the
+prefix below followed by `<PR number>-<run ID>-<attempt>`. Its description is the full lowercase head
+SHA, a hyphen and a unique runner label (`reviewed-` and 32 random lowercase hex digits). The Mac
+keeps the decision separately. A label only routes the job.
+
+| Workflow | Rerun this job | Mac job | Label prefix |
+| --- | --- | --- | --- |
+| `startup-gate.yml` | `route-startup-gate` | `startup-gate` | `mac-startup-gate-` |
+| `release.yml` | `route-package` | `package` | `mac-package-` |
+| `ci.yml` | `route-mac-native` | `mac-native` | `mac-native-` |
+
+A canceled Mac job that never acquired a GitHub runner retries through the routing job when it was
+the only failed non-gate job. To ask for a reservation by hand, rerun the routing job. Rerunning
+the Mac job alone ignores an old reservation.
+
+The Mac verifies the open PR, reviewed SHA, fork, branch, target, workflow, job, run and attempt
+before connecting a just-in-time runner. Install the trusted hook and expiring job approval outside
+the checkout. Reject missing data and mismatches by stopping the worker before any step. Run one
+job at a time, in a fresh non-admin guest without host mounts, credentials or clipboard. Discard
+the VM and remove its registration after the job. The persistent hook still refuses forks.
+
+If the Mac disappears after routing, deleting the label alone leaves a job waiting. Cancel the run
+and rerun failed jobs to use GitHub's Mac. The new attempt ignores the old output.
 
 ### Persistent runner
 
@@ -242,7 +279,7 @@ libraries from CI's cache: a Mac that is a new virtual machine for each job has 
 Many Requests) after a few downloads of the 430 MB.
 
 The repository is public, so a pull request's code is anyone's code, its workflow files included. `startup-gate.yml` sends the
-job to the Mac only for pushes, manual runs and pull requests from this repository's own branches, but that is only
+job to the persistent runner only for pushes, manual runs and pull requests from this repository's own branches, but that is only
 routing: a fork's pull request runs the fork's workflows, which could name the runner's labels in any job. A personal
 account's repository has no runner groups to restrict a runner to a workflow, so the Mac enforces it itself, outside
 anything a pull request can change: `scripts/runner-job-started.sh`, installed as the runner's job-started hook, fails

@@ -13,8 +13,11 @@ import java.util.Map;
 final class MeasureService extends HealthServices.Service {
   private static final int GET_API_VERSION = 1, REGISTER = 2, UNREGISTER = 3, GET_CAPABILITIES = 4;
 
-  /** Each callback with the reading it last heard, NaN for none yet; guarded by this. */
-  private final Map<IBinder, Float> callbacks = new LinkedHashMap<>();
+  /** What a callback last heard; the reading is NaN while there is none. */
+  private record Told(int availability, float bpm) {}
+
+  /** Each callback with what it last heard, null for nothing yet; guarded by this. */
+  private final Map<IBinder, Told> callbacks = new LinkedHashMap<>();
   private final Outbox outbox = new Outbox();
 
   MeasureService() {
@@ -28,12 +31,14 @@ final class MeasureService extends HealthServices.Service {
         reply.writeNoException();
         reply.writeInt(1);
       }
-      case GET_CAPABILITIES -> answer(reply, new Proto.Writer()
-          .message(1, c -> c.message(1, HealthData.HEART_RATE::write)).toBytes());
+      case GET_CAPABILITIES -> answer(reply, new Proto.Writer().message(1, c -> {
+        if (HealthServices.has(HealthData.HEART_RATE)) c.message(1, HealthData.HEART_RATE::write);
+      }).toBytes());
       case REGISTER -> {
         String type = requested(message(data));
         IBinder callback = data.readStrongBinder(), status = data.readStrongBinder();
-        String error = !type.equals(HealthData.HEART_RATE.name()) ? type + " cannot be measured on this device"
+        String error = !type.equals(HealthData.HEART_RATE.name()) || !HealthServices.has(HealthData.HEART_RATE)
+            ? type + " cannot be measured on this device"
             : !Sensors.heartRatePermitted() ? HealthServices.missing(Sensors.heartRatePermission()) : null;
         reply.writeNoException();
         status(status, error);
@@ -74,18 +79,17 @@ final class MeasureService extends HealthServices.Service {
   /** Tells each callback what it has not heard: whether there is a reading, and the reading. */
   void heartRateChanged() {
     synchronized (this) {
-      float bpm = Sensors.heartRate();
-      boolean none = Float.isNaN(bpm);
+      Told now = new Told(HealthServices.heartRateAvailability(), HealthServices.heartRate());
       callbacks.replaceAll((callback, told) -> {
-        if (told == null || none != told.isNaN()) availability(callback, none ? HealthData.ACQUIRING : HealthData.AVAILABLE);
-        if (!none && (told == null || told != bpm)) reading(callback, bpm);
-        return bpm;
+        if (told == null || told.availability != now.availability) availability(callback, now.availability);
+        if (!Float.isNaN(now.bpm) && (told == null || told.bpm != now.bpm)) reading(callback, now.bpm);
+        return now;
       });
     }
     outbox.send();
   }
 
-  /** Between tests. */
+  /** Between tests, and when the permission is gone: a measure callback has no event for that. */
   synchronized void close() {
     callbacks.clear();
   }

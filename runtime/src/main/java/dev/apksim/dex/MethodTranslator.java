@@ -3056,6 +3056,9 @@ final class MethodTranslator implements Opcodes {
               superInterfaceSink.accept(ownerName);
             }
           }
+          if ("<init>".equals(m.name())) {
+            ownerName = constructorOwner(ownerName, m);
+          }
           call(INVOKESPECIAL, ownerName, m, itf);
         }
       }
@@ -3144,6 +3147,21 @@ final class MethodTranslator implements Opcodes {
       sup = s.superclass();
     }
     return false;
+  }
+
+  // ART can resolve invoke-direct C.<init> through a chain of classes whose forwarding constructors
+  // were removed. HotSpot needs the declaring class. Stop at the first declaration or framework boundary.
+  private String constructorOwner(String cls, DexFile.MethodRef m) {
+    String current = cls;
+    for (int depth = 0; depth < 64; depth++) {
+      // The APK may contain compile-time stubs for platform classes with no constructors.
+      if (current.startsWith("java/") || current.startsWith("android/")) return current;
+      Hierarchy.Shape s = shape(current, m);
+      if (s == null || s.superclass() == null) break;
+      if (s.declares()) return current;
+      current = s.superclass();
+    }
+    return cls;
   }
 
   private Hierarchy.Shape shape(String cls, DexFile.MethodRef m) {
@@ -3617,6 +3635,16 @@ final class MethodTranslator implements Opcodes {
       mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/Natives", m.name(), m.descriptor(), false);
       return;
     }
+    if (opcode == INVOKEVIRTUAL && "java/lang/Class".equals(ownerName) && "getClassLoader".equals(m.name())
+        && !owner.startsWith("net/bytebuddy/") && !owner.startsWith("org/mockito/")) {
+      // An app's class has its Context's loader, a PathClassLoader, on a device; here the JVM's defines it (AppLoader).
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/AppLoader", "of", "(Ljava/lang/Class;)Ljava/lang/ClassLoader;", false);
+      return;
+    }
+    if (opcode == INVOKESTATIC && "java/lang/reflect/Proxy".equals(ownerName) && "newProxyInstance".equals(m.name())) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/AppLoader", "newProxyInstance", m.descriptor(), false);
+      return;
+    }
     if (opcode == INVOKESTATIC && "java/lang/ClassLoader".equals(ownerName) && "getSystemClassLoader".equals(m.name())
         && !owner.startsWith("net/bytebuddy/") && !owner.startsWith("org/mockito/")) {
       // Android's has the platform's classes only, the JVM's the app's too (SystemLoader). Byte Buddy and Mockito run as
@@ -3634,6 +3662,12 @@ final class MethodTranslator implements Opcodes {
       // APK's DEX files onto the app's path (AppLoader) for a VM before 2.1; other code (e.g. Objenesis/Mockito) keeps
       // HotSpot values.
       mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/AppProperties", "getProperty", m.descriptor(), false);
+      return;
+    }
+    if (opcode == INVOKESTATIC && "java/lang/System".equals(ownerName) && "getProperty".equals(m.name())
+        && !owner.startsWith("net/bytebuddy/") && !owner.startsWith("org/mockito/") && !owner.startsWith("org/objenesis/")) {
+      // java.runtime.name alone for all other code: libGDX tells Android by it, also under the names R8 gives it.
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/AppProperties", "getHostProperty", m.descriptor(), false);
       return;
     }
     if (opcode == INVOKEVIRTUAL && "java/lang/Class".equals(ownerName)

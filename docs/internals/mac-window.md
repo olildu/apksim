@@ -75,7 +75,9 @@ slot and the Wi-Fi/battery `W-60` to `W-16` point slot at the current zoom (`dev
 8 points right or the right icons 8 points left of an overlapping camera (clamped clear of the clock). Streamed
 bars use the device density instead, with the same distances in dp.
 The Mac and app clipboards stay in sync both ways. http(s)/mailto links the
-app opens outside itself go to the Mac's browser/mail app. A browser sign-in comes back (issue 336,
+app opens outside itself go to the Mac's browser/mail app. The app's PackageManager finds a browser for any http(s) VIEW
+(`InstallState.standInBrowser`: Chrome's package, behind the app's own filters and other apps'), when its `<queries>` let
+it see one, as on a device; starting the page needs no `<queries>`. A browser sign-in comes back (issue 336,
 `DeviceControls.openOnHost`): a web link with a `redirect_uri`/`redirect_url` that one of the app's own VIEW/BROWSABLE
 filters takes (a custom scheme; an https App Link never: `ASWebAuthenticationSession` needs an Associated Domains entitlement for its host, so it goes the way below, issue 436) runs in `ASWebAuthenticationSession`
 (`SimWindow.webAuth`), in the Mac window and in a beamed instance (its window is hidden, not absent), and the callback
@@ -103,7 +105,7 @@ entry, or a screen deep inside; a simple name such as `SecondActivity` works whe
 filter it gets MAIN and that filter's LAUNCHER or HOME category, else the component alone; an alias stays the intent's
 component and its targetActivity is made (the test app's `.SecondAlias`). `restart` starts it again
 and `process-death` rebuilds it; one the manifest lacks stops the launch with exit 2 and the list; not in test runs.
-With no LAUNCHER activity the first MAIN/HOME one starts), `--appearance dark`, `--locale de-DE`, `--timezone America/New_York`, `--clock 2026-01-01T09:41:00Z`, `--font-scale 1.3`, `--permissions ask|grant|deny` (grant = `adb install -g`),
+With no LAUNCHER activity the first MAIN/HOME one starts), `--appearance dark`, `--locale de-DE` (in effect before the app's `Application.onCreate`, so its strings load in that locale), `--timezone America/New_York`, `--clock 2026-01-01T09:41:00Z`, `--font-scale 1.3`, `--permissions ask|grant|deny` (grant = `adb install -g`),
 `--biometrics enrolled`, `--bluetooth on|off`, `--sensor NAME=VALUE`, `--status-bar on|off`, `--nav-bar gesture|buttons|off` (`buttons`: three-button navigation, a 48 dp bar with Back, Home and Recents drawn in the window, which take its touches: Back and Home act, Recents does nothing in a single app; `SystemBars.buttonTouch`), `--snapshot` (screenshot tests: cold launch), `--window canvas|front|nofocus|background|minimized|hidden` (default for every launch:
 `APKSIM_WINDOW`; typed with `--instrument`, a viewer of the test run: instrumentation-tests.md "Watching a test run"), `--float-on-top` (every launch: `APKSIM_FLOAT_ON_TOP=1`; `floatOnTop`/`applyFloat` in `simwindow.m`,
 issue 701: the window at NSFloatingWindowLevel, on every Space, with FullScreenAuxiliary and CanJoinAllApplications, in

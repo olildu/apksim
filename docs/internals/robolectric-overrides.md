@@ -150,6 +150,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `org.robolectric.shadows.ShadowSimDisplayManagerGlobal` (host.md) is apksim's subclass, not a copy: it overrides
   `ShadowDisplayManagerGlobal.addDisplay` and `changeDisplay`. Check both still exist at a Robolectric upgrade (the
   `@Override`s fail the build).
+- `TimeZones.ShadowSimAlarmManager` subclasses `ShadowAlarmManager` and reflects on its private `scheduledAlarms` field
+  so every context's `AlarmManager` in a running instance shares the first manager's queue and `nextWallClockAt` can be
+  recomputed without copying it. Re-check that field name and type (`PriorityQueue<InternalScheduledAlarm>`, a
+  `Collection<? extends ScheduledAlarm>`) at every Robolectric upgrade: `ci-smoke.sh`'s `apksim://alarms` check
+  exercises it.
 - **Replaced shadows and the classes below them** (issue 898): an object has one shadow, of its own class or the
   nearest superclass with one, and a method is called on the shadow class of the class that declares it. So when
   `SimRunner` replaces the shadow of a class, Robolectric's shadows of its subclasses must be replaced too, with ones that
@@ -159,9 +164,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   ever shown, in a TabActivity or an AndroidX FragmentTabHost. A tab that is an activity is launched by ActivityThread,
   which needs its system context and `getSdkSandboxPackageName`. `scripts/stub-census.sh` (CI) fails on the next such class:
   it reads every registration in `SimRunner`, conditional ones too, and the framework's class hierarchy.
+- `ShadowSimNativeActivity` (issue 1144) extends `TestActivities.ShadowSimActivity` for `android.app.NativeActivity`
+  (one shadow per object) and implements its framework natives (`loadNativeCode`, `getDlError`, `unloadNativeCode`
+  and the `on*Native` callbacks) through `NativeActivityBridge` / `native/nativeactivity.c` (native.md). The framework's
+  own Java lifecycle code still runs; NativeActivity's surface and input-queue callbacks are no-ops until the window
+  and input wiring exist (issues 899, 1132), and `loadNativeCode` notes the missing window once through `KnownGaps.note`.
 - Known gaps (`KnownGaps`, `ShadowKnownGaps`): what apksim is known to lack, said when an app meets it (the tripwire above
-  finds the natives nobody knew of). Two kinds, each in `gaps` (`known gap: ...` after the natives), after the exit line
-  (`[apksim] known gaps in this run: ...`, `Exits.log`) and in a native crash's summary (host.md "Fatal signals"):
+  finds the natives nobody knew of). Three kinds, each in `gaps` (`known gap: ...` after the natives), after the exit
+  line (`[apksim] known gaps in this run: ...`, `Exits.log`) and in a native crash's summary (host.md "Fatal signals"):
   - The manifest's declarations apksim ignores, one line at launch: components with another `android:process` (count and
     names; providers apart, as `InstallState.installProviders` never creates those), `isolatedProcess` services,
     `sharedUserId` (not with a `sharedUserMaxSdkVersion` below 37, which a device's Android 17 ignores too). A
@@ -176,6 +186,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     and say nothing on `testapks/gaps-fixture`. Left out, not tried there: `AudioRecord`
     without `--mic`, `SpeechRecognizer`, classic Bluetooth sockets, the legacy
     camera, data and multimedia messages. A new entry needs a `missing` row (`partial` where only a part is) in `subsystem-audit.py`'s STATUS.
+  - Limitations of a partly supported subsystem, one line when reached (`KnownGaps.note`): a loaded `NativeActivity`
+    has no `ANativeWindow` or `AInputQueue` yet, so an app that draws stays black (`ShadowSimNativeActivity`).
 
   The state is in system properties: `AppInfo` runs outside the sandbox, the shadows inside it, each with its own copy of
   the class. In a test run the lines come once per process, whatever the test; `serve` and `beam` sessions have them in
@@ -255,11 +267,17 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   caches with clearable `ConcurrentHashMap`s dropped by `ShadowWrangler.trimIdle()` on standby ready (`Standby`) and
   first idle trim (`HeapTrim`), bringing Android 17 idle and standby footprints back to Android 16 levels. Re-copy and
   re-apply at every Robolectric upgrade.
-- `scripts/relocate-libs.java` `patchVelocityMovement`: `ShadowVelocityTracker.Movement.clear` also forgets its positions.
-  Robolectric resets only the pointer count while `hasPointer` looks at the positions, so a recycled tracker counted an
-  earlier gesture's samples, and a fling soon after another (or after a test whose clock had run further) got a wrong
-  speed or none (`InputUpgradeTest.aFlingHasTheFingersSpeed`, after any test that had flung). The build fails if the
-  class changes shape.
+- `ShadowSimVelocityTracker` replaces Robolectric's `VelocityTracker` with libinput's (`VelocityTracker.cpp`, LSQ2, the
+  default for touches): the slope at the newest sample of the parabola through the last 20 samples of the last 100 ms,
+  and nothing from before a gap of more than 40 ms, between two samples or before the lift. Robolectric's averaged over
+  200 ms, did not look at when the finger lifted, so a list held still and let go went on at the speed it had before
+  (a still finger sends no moves), and read only the newest sample of an event with history. Its speeds are within
+  0.02 px/s of the C++ on 3,000 random tracks. Not done: `getAxisVelocity` (0, as before) and the other strategies
+  (`InputUpgradeTest.aFlingHasTheFingersSpeed`).
+- `ShadowSimMotionEvent.splitWhole`: `MotionEvent.split`, by which ViewGroup gives each of two views the finger on it.
+  Robolectric's (4.18.1, and its main in December 2026) passes nanoseconds as milliseconds, leaves out the event's
+  offset, so x and y were off by where the parent is, and of an event with history keeps the oldest place and drops the
+  rest (`InputUpgradeTest.aFingerOnEachOfTwoViewsKeepsItsTimesPlaceAndHistory`).
 - `patchShadowView` drops Robolectric's full-display answer for `getWindowVisibleDisplayFrame`. Android's
   `ViewRootImpl` already subtracts the window's visible insets. In a transparent editor a global layout listener
   read a bottom of 1782 with a 642 px keyboard up, while the framework returned 1140.
@@ -535,7 +553,8 @@ first call on the manager then crashed. The answers below were compared with an 
 
 - `SimServices` has the binders: `LazyBinderServices.onMiss` asks it on a service's first lookup, so nothing is built at
   launch. Each extends the AIDL interface's `Default` and answers what a phone with nothing of that kind answers: game
-  (mode, configuration), domain_verification (the web links the manifest declares), midi (no devices), people (conversation
+  (mode, configuration), domain_verification (the web links the manifest declares, and what
+  `pm set-app-links` recorded for them: `AppLinks`, docs/internals/adb.md), midi (no devices), people (conversation
   statuses), lights (none), hardware_properties, security_state (patch levels, kernel), serial (no ports), blob_store,
   sdk_sandbox (no sandbox to load into: the documented load error), device_lock, pcc_sandbox, file, uri_grants,
   media_communication. `reset()` drops them between tests.
@@ -545,7 +564,8 @@ first call on the manager then crashed. The answers below were compared with an 
   and their reports dropped), PackageInstaller's staged sessions, GnssCapabilities, the managed subscriptions policy, contact
   keys (the permission check, then nothing stored) and AutofillManager's user data and field classification (no service:
   empty). Values a test sets win. `VolumeKeys` answers `getSession2Tokens`.
-- `SystemFeatures` lists `android.software.midi` and `android.software.device_lock` for handhelds, as the emulator does.
+- `SystemFeatures` lists `android.software.midi` and `android.software.device_lock` for handhelds, as the emulator does, and
+  `android.software.credentials` for handhelds and watches, as AOSP's `handheld_core_hardware.xml` and `wearable_core_hardware.xml` do.
 - Left null: `app_search` (the platform's document index is not simulated; a service that failed every session would be no
   better) and `app_function`, which is indexed by it.
 - Not done: the app's own MidiDeviceService and MediaSession2 sessions are not listed; `createHintSession` accepts another

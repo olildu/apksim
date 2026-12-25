@@ -301,7 +301,16 @@ public class SimRunner extends RobolectricTestRunner {
       Config base = c.get(Config.class);
       // A running launch gets the device's qualifiers before Application.attachBaseContext/onCreate so code that
       // caches DisplayMetrics.density or screen size at startup does not see Robolectric's 320x470 mdpi default.
+      // A --locale goes first, so the Application's onCreate loads its strings in that locale.
       String launchQualifiers = !TestActivities.testRun() ? System.getProperty("apksim.qualifiers") : null;
+      String launchLocale = !TestActivities.testRun() ? System.getProperty("apksim.locale") : null;
+      // A tag with no language ("pt_BR", "") is not a locale: nothing is set for it, as without --locale.
+      Locale locale = launchLocale == null ? null : Locale.forLanguageTag(launchLocale);
+      if (locale != null && !locale.getLanguage().isEmpty()) {
+        Locale.setDefault(locale);
+        String localeQualifier = DeviceControls.localeQualifier(locale);
+        launchQualifiers = launchQualifiers == null ? localeQualifier : localeQualifier + "-" + launchQualifiers;
+      }
       boolean setApp = chosen != null && base != null && Config.Builder.isDefaultApplication(base.application());
       boolean setQualifiers = launchQualifiers != null && base != null && base.qualifiers().isEmpty();
       if (!setApp && !setQualifiers) return c;
@@ -503,6 +512,7 @@ public class SimRunner extends RobolectricTestRunner {
       if (isLoaded(loader, "dev.apksim.RealTimeClock")) RealTimeClock.endTest();
       if (isLoaded(loader, "dev.apksim.Thermal")) Thermal.reset();
       if (isLoaded(loader, "dev.apksim.ShadowSimNotificationManager")) ShadowSimNotificationManager.resetSim();
+      if (isLoaded(loader, "dev.apksim.TimeZones$ShadowSimAlarmManager")) TimeZones.ShadowSimAlarmManager.resetSim();
       if (isLoaded(loader, "dev.apksim.SimServices")) SimServices.reset();
       if (isLoaded(loader, "dev.apksim.ShadowSimJobScheduler")) ShadowSimJobScheduler.reset();
       if (isLoaded(loader, "dev.apksim.ShadowSimCookieManager")) ShadowSimCookieManager.reset();
@@ -518,6 +528,7 @@ public class SimRunner extends RobolectricTestRunner {
       if (isLoaded(loader, "dev.apksim.camera.FakeCamera")) dev.apksim.camera.FakeCamera.reset();
       if (isLoaded(loader, "dev.apksim.camera.ShadowSimCameraManager")) dev.apksim.camera.ShadowSimCameraManager.reset();
       if (isLoaded(loader, "dev.apksim.ExternalBinders")) ExternalBinders.clear();
+      if (Main.HAS_PLUGINS) ServicePlugins.closeAll();
       if (isLoaded(loader, "dev.apksim.wear.HealthServices")) dev.apksim.wear.HealthServices.reset();
       if (isLoaded(loader, "com.google.android.wearable.compat.WearableActivityController")) {
         com.google.android.wearable.compat.WearableActivityController.reset();
@@ -665,9 +676,11 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.hardware.biometrics.BiometricManager", "dev.apksim.ShadowNoBiometrics", "0"},
       {"android.security.advancedprotection.AdvancedProtectionManager", "dev.apksim.ShadowSimAdvancedProtection", "0"},
       {"android.hardware.biometrics.BiometricPrompt", "dev.apksim.ShadowSimBiometricPrompt", "0"},
+      {"android.app.KeyguardManager", "dev.apksim.ShadowSimKeyguardManager", "0"},
       {"android.app.UiAutomation", "dev.apksim.ShadowSimUiAutomation", "0"},
       {"android.app.ActivityClient", "dev.apksim.TestActivities$ShadowSimActivityClient", "0"},
       {"android.app.Activity", "dev.apksim.TestActivities$ShadowSimActivity", "0"},
+      {"android.app.NativeActivity", "dev.apksim.ShadowSimNativeActivity", "0"},
       // An object has one shadow, so a class below a replaced one needs a shadow that extends the replacement, where
       // Robolectric has its own for it (scripts/stub-census.java fails the build otherwise; issue 898).
       {"android.app.ActivityGroup", "dev.apksim.TestActivities$ShadowSimActivityGroup", "0"},
@@ -726,6 +739,7 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.bluetooth.BluetoothGatt", "dev.apksim.ble.Devices$ShadowSimBluetoothGatt", "0"},
       {"android.bluetooth.BluetoothDevice", "dev.apksim.ble.Devices$ShadowSimBluetoothDevice", "0"},
       {"android.view.MotionEvent", "dev.apksim.ShadowSimMotionEvent", "0"},
+      {"android.view.VelocityTracker", "dev.apksim.ShadowSimVelocityTracker", "0"},
       {"android.view.ViewRootImpl", "dev.apksim.ShadowSimViewRootImpl", "0"},
       {"com.android.internal.dev.perfetto.sdk.PerfettoNativeMemoryCleaner", "dev.apksim.trace.ShadowSimPerfettoTrace$ShadowNativeMemoryCleaner", "0"},
       {"com.android.internal.dev.perfetto.sdk.PerfettoTrace", "dev.apksim.trace.ShadowSimPerfettoTrace$ShadowPerfettoTrace", "0"},
@@ -797,6 +811,7 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.app.SearchManager", "dev.apksim.EmptyServices$ShadowSimSearchManager", "0"},
       {"android.content.pm.LauncherApps", "dev.apksim.EmptyServices$ShadowSimLauncherApps", "0"},
       {"android.view.translation.TranslationManager", "dev.apksim.EmptyServices$ShadowSimTranslationManager", "0"},
+      {"android.credentials.CredentialManager", "dev.apksim.EmptyServices$ShadowSimCredentialManager", "0"},
       {"android.content.pm.PackageInstaller", "dev.apksim.ServiceAnswers$ShadowSimPackageInstaller", "0"},
       {"android.app.admin.DevicePolicyManager", "dev.apksim.ServiceAnswers$ShadowSimDevicePolicyManager", "0"},
       {"android.location.LocationManager", "dev.apksim.ServiceAnswers$ShadowSimLocationManager", "0"},
