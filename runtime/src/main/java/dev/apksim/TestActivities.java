@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.view.View;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -123,6 +124,25 @@ public final class TestActivities {
     }
     long total = TimeUnit.MILLISECONDS.toNanos(millis);
     pumpFor(total > Long.MAX_VALUE - nanos ? Long.MAX_VALUE : total + nanos);
+  }
+
+  /** Thread.sleep(Duration) in app and test code, as above. */
+  public static void sleep(Duration duration) throws InterruptedException {
+    long nanos = TimeUnit.NANOSECONDS.convert(duration);  // saturates
+    if (nanos <= 0 || !pumpsWhileSleeping()) {
+      Thread.sleep(duration);
+      return;
+    }
+    pumpFor(nanos);
+  }
+
+  /** TimeUnit.sleep in app and test code, as above; the unit's own sleep where nothing is to be run meanwhile. */
+  public static void sleep(TimeUnit unit, long duration) throws InterruptedException {
+    if (duration <= 0 || !pumpsWhileSleeping()) {
+      unit.sleep(duration);
+      return;
+    }
+    pumpFor(unit.toNanos(duration));
   }
 
   /**
@@ -691,9 +711,36 @@ public final class TestActivities {
       ProfileRecorder.fullyDrawn();
     }
 
+    // On a device finish sends the result through Binder before returning. Host drains finishes later,
+    // when the sender may already have changed the result or an object inside its extras.
+    private boolean sentResult;
+    private int sentCode;
+    private Intent sentData;
+
+    @Override public int getResultCode() { return sentResult ? sentCode : super.getResultCode(); }
+    @Override public Intent getResultIntent() { return sentResult ? sentData : super.getResultIntent(); }
+
+    private void snapshotResult() {
+      sentCode = super.getResultCode();
+      Intent data = super.getResultIntent();
+      if (data != null) {
+        android.os.Parcel parcel = android.os.Parcel.obtain();
+        try {
+          data.writeToParcel(parcel, 0);
+          parcel.setDataPosition(0);
+          sentData = Intent.CREATOR.createFromParcel(parcel);
+          sentData.setExtrasClassLoader(realActivity.getClassLoader());
+        } finally {
+          parcel.recycle();
+        }
+      }
+      sentResult = true;
+    }
+
     @Implementation
     @Override
     protected void finish() {
+      if (!testRun() && !sentResult) snapshotResult();
       Exits.finishing(realActivity, "finish");  // who, for the exit line if it was the last activity
       Bundles.finishing(realActivity);  // a failure bundle's tree, while this activity's windows are still there
       super.finish();
@@ -796,6 +843,30 @@ public final class TestActivities {
       if (results == null) return;
       Activity a = realActivity;
       post(() -> permissionsResult(a, requestCode, permissions, results, deviceId));
+    }
+
+    /**
+     * With the sender's fill-in intent, which Robolectric keeps for a test to read and does not send: a widget's or a
+     * notification's list row says with it which row was tapped. As there, the flags to set and clear are not applied.
+     */
+    @Implementation
+    @Override
+    public void startIntentSenderForResult(android.content.IntentSender sender, int requestCode, Intent fillIn, int flagsMask, int flagsValues,
+        int extraFlags, Bundle options) throws android.content.IntentSender.SendIntentException {
+      if (fillIn == null || !(sender instanceof org.robolectric.fakes.RoboIntentSender robo)) {
+        super.startIntentSenderForResult(sender, requestCode, fillIn, flagsMask, flagsValues, extraFlags, options);
+        return;
+      }
+      try {
+        ReflectionHelpers.callInstanceMethod(org.robolectric.shadows.ShadowPendingIntent.class, Shadow.extract(robo.getPendingIntent()), "send",
+            ReflectionHelpers.ClassParameter.from(Context.class, realActivity), ReflectionHelpers.ClassParameter.from(int.class, 0),
+            ReflectionHelpers.ClassParameter.from(Intent.class, fillIn), ReflectionHelpers.ClassParameter.from(android.app.PendingIntent.OnFinished.class, null),
+            ReflectionHelpers.ClassParameter.from(android.os.Handler.class, null), ReflectionHelpers.ClassParameter.from(String.class, null),
+            ReflectionHelpers.ClassParameter.from(Bundle.class, options), ReflectionHelpers.ClassParameter.from(int.class, requestCode));
+      } catch (RuntimeException e) {
+        if (e.getCause() instanceof android.app.PendingIntent.CanceledException c) throw new android.content.IntentSender.SendIntentException(c);
+        throw e;
+      }
     }
 
     @org.robolectric.util.reflector.ForType(Activity.class)
@@ -1171,6 +1242,25 @@ public final class TestActivities {
     protected boolean stopService(Intent service) {
       boolean recorded = super.stopService(service);
       return testRun() ? recorded : BackgroundWork.stopService(service);
+    }
+
+    // Android 14's forms, with the flags in a BindServiceFlags. Robolectric has only those with an int, so these ran
+    // the framework's code, which asks the activity manager: false, and the service was never made.
+    @Implementation(minSdk = 34)  // UPSIDE_DOWN_CAKE
+    protected boolean bindService(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags) {
+      return bindService(intent, connection, (int) flags.getValue());
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindService(Intent intent, Context.BindServiceFlags flags, java.util.concurrent.Executor executor,
+        android.content.ServiceConnection connection) {
+      return bindService(intent, (int) flags.getValue(), executor, connection);
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindServiceAsUser(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags,
+        android.os.UserHandle user) {
+      return bindServiceAsUser(intent, connection, (int) flags.getValue(), user);
     }
 
     @org.robolectric.annotation.RealObject private Context self;
@@ -1614,6 +1704,7 @@ public final class TestActivities {
           SimRunner.installExperimentalPilot("dev.apksim.WearablePilot", app);
         }
         try {
+          if (NativeUptime.enabled()) NativeUptime.catchUp(0);
           InstallState.beforeApplicationOnCreate(app);
         } catch (Throwable crash) {
           // A content provider that failed with -Dapksim.providerFailures=fail (running instances log and go on by
@@ -1627,6 +1718,8 @@ public final class TestActivities {
         java.lang.reflect.Method m = Instrumentation.class.getDeclaredMethod(
             "$$robo$$android_app_Instrumentation$callApplicationOnCreate", android.app.Application.class);
         m.setAccessible(true);
+        // Deadlines posted here must start after the time spent preparing the process.
+        if (NativeUptime.enabled()) NativeUptime.catchUp(0);
         m.invoke(self, app);
       } catch (java.lang.reflect.InvocationTargetException e) {
         // A running instance's Application.onCreate threw: on a device the main thread dies with it (Crashes). Returns
@@ -1812,6 +1905,7 @@ public final class TestActivities {
           && RuntimeEnvironment.getApplication().getPackageManager().resolveActivity(intent, 0) == null) {
         throw new android.content.ActivityNotFoundException("No Activity found to handle " + intent);
       }
+      Cameras.checkCapturePermission(who, intent);
       Instrumentation.ActivityResult r = super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
       Restarts.started(intent);  // running instances: a start just before an exit is the app restarting (issue 658)
       AppTasks.requested(intent, who);
@@ -1828,6 +1922,7 @@ public final class TestActivities {
     @Override
     protected Instrumentation.ActivityResult execStartActivity(Context who, IBinder contextThread, IBinder token,
         String target, Intent intent, int requestCode, Bundle options) {
+      Cameras.checkCapturePermission(who, intent);
       Instrumentation.ActivityResult r = super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
       Restarts.started(intent);
       AppTasks.requested(intent, who);

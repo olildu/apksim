@@ -25,7 +25,11 @@ import org.robolectric.shadows.ShadowActivity;
  */
 final class ActivityResults {
   /** {@code record}: the activity that asks, which may be recreated before the answer: then the new instance gets it. */
-  private record Request(ActivityController<? extends Activity> record, Intent intent) {
+  record Request(ActivityController<? extends Activity> record, Intent intent, int code, String target) {
+    Request(ActivityController<? extends Activity> record, ShadowActivity.IntentForResult start) {
+      this(record, start.intent, start.requestCode, org.robolectric.shadows.ApksimResults.target(start.intent));
+    }
+
     Activity requester() {
       return record.get();
     }
@@ -37,6 +41,10 @@ final class ActivityResults {
 
     boolean wantsFolder() {
       return Intent.ACTION_OPEN_DOCUMENT_TREE.equals(intent.getAction());
+    }
+
+    boolean isCapture() {
+      return android.provider.MediaStore.ACTION_IMAGE_CAPTURE.equals(intent.getAction());
     }
 
     /** The type of the file to save. */
@@ -62,16 +70,18 @@ final class ActivityResults {
   private int pickTicket = -1;
   private boolean pickingMultiple;
   private DocumentChooser chooser;
+  private android.app.AlertDialog captureDialog;
+  private Activity captureOver;
 
   /** An in-app activity started for a result: its result goes to the requester when it finishes. */
-  void started(ActivityController<? extends Activity> c, ActivityController<? extends Activity> requester, Intent intent) {
-    inApp.put(c, new Request(requester, intent));
+  void started(ActivityController<? extends Activity> c, Request request) {
+    inApp.put(c, request);
   }
 
   /** A for-result intent the system starts in another app: the id its result comes back under. */
-  int elsewhere(ActivityController<? extends Activity> requester, Intent intent) {
+  int elsewhere(Request request) {
     int id = nextId++;
-    elsewhere.put(id, new Request(requester, intent));
+    elsewhere.put(id, request);
     return id;
   }
 
@@ -92,6 +102,12 @@ final class ActivityResults {
   /** An activity started here for another app's request: its result goes back to the system under {@code token}. */
   void startedFor(ActivityController<? extends Activity> c, int token) {
     forOther.put(c, token);
+  }
+
+  /** A direct return to a live requester, rather than a task clear or an activity finishing under another. */
+  boolean returnsTo(ActivityController<? extends Activity> done, Activity caller) {
+    Request r = inApp.get(done);
+    return r != null && r.requester() == caller && !caller.isFinishing() && !caller.isDestroyed();
   }
 
   void finished(ActivityController<? extends Activity> done) {
@@ -122,13 +138,21 @@ final class ActivityResults {
   }
 
   /** A for-result intent no activity here handles: a picker, something the Mac opens, or cancelled. */
-  void outside(ActivityController<? extends Activity> requester, Intent intent) {
-    Request r = new Request(requester, intent);
+  void outside(Request request) {
+    Request r = request;
+    Intent intent = r.intent();
     String action = String.valueOf(intent.getAction());
     if (action.equals("android.content.pm.action.REQUEST_PERMISSIONS")) return;  // Permissions answers these
     boolean picker = action.equals(Intent.ACTION_OPEN_DOCUMENT) || action.equals(Intent.ACTION_GET_CONTENT)
         || action.equals(Intent.ACTION_PICK) || action.equals("android.provider.action.PICK_IMAGES");
+    boolean capture = Cameras.fake() && android.provider.MediaStore.ACTION_IMAGE_CAPTURE.equals(action);
     String mime = picker ? picks(intent) : null;
+    if (capture && picking == null) {
+      picking = r;
+      System.err.println("[apksim] camera capture waiting: choose in the app's window, or answer with `pick`, `pick FILE`, or `pick cancel`");
+      showCapture(r.requester(), r);
+      return;
+    }
     if (r.wantsPlace() && picking == null) {
       picking = r;
       System.err.println("[apksim] " + (r.wantsFolder() ? "a folder is asked for: choose it in the app's window, or `pick /sdcard/FOLDER`"
@@ -206,11 +230,42 @@ final class ActivityResults {
     picking = null;
   }
 
+  private void showCapture(Activity over, Request r) {
+    try {
+      android.app.AlertDialog d = DocumentChooser.builder(over)
+          .setTitle("Camera")
+          .setMessage("Take a photo with the simulated camera?")
+          .setPositiveButton("Take photo", (dlg, which) -> {
+            if (picking == r) pickCapture("");
+          })
+          .setNegativeButton("Cancel", (dlg, which) -> {
+            if (picking == r) answerPick(List.of());
+          })
+          .setOnCancelListener(dlg -> {
+            if (picking == r) answerPick(List.of());
+          })
+          .create();
+      DocumentChooser.open(d);
+      captureDialog = d;
+      captureOver = over;
+    } catch (RuntimeException e) {
+      System.err.println("[apksim] the camera dialog could not be shown, cancelled: " + e);
+      if (picking == r) answerPick(List.of());
+    }
+  }
+
+  private void closeCapture() {
+    DocumentChooser.close(captureDialog);
+    captureDialog = null;
+    captureOver = null;
+  }
+
   private void closePicker() {
     if (pickTicket >= 0) SimWindow.dismissPick();
     pickTicket = -1;
     if (chooser != null) chooser.dismiss();
     chooser = null;
+    closeCapture();
   }
 
   /** Polled each loop turn: the Mac panel's answer. */
@@ -229,6 +284,10 @@ final class ActivityResults {
       return;
     }
     if (chooser != null && chooser.over() != asks) show(() -> chooser.movedTo(asks));
+    if (captureDialog != null && captureOver != asks) {
+      closeCapture();
+      showCapture(asks, picking);
+    }
     if (pickTicket < 0) return;
     String paths = SimWindow.pickResult(pickTicket);
     if (paths == null) return;
@@ -242,12 +301,72 @@ final class ActivityResults {
    */
   String pick(String[] a) {
     if (picking == null) return Answers.failed("no picker is waiting");
+    if (picking.isCapture()) return pickCapture(String.join(" ", java.util.Arrays.copyOfRange(a, 1, a.length)));
     if (picking.wantsPlace()) return pickPlace(String.join(" ", java.util.Arrays.copyOfRange(a, 1, a.length)));
     List<String> files = new ArrayList<>();
     for (int i = 1; i < a.length; i++) if (!a[i].equals("cancel")) files.add(Storage.absolute(a[i]).toString());
     // No file is a request cancelled: what `pick cancel` asks for, and a `pick` with nothing after it does not.
     boolean asked = !files.isEmpty() || a.length > 1 && a[1].equals("cancel");
     return asked ? answerPick(files) : Answers.failed(answerPick(files));
+  }
+
+  /**
+   * Answers a waiting {@code MediaStore.ACTION_IMAGE_CAPTURE} request: {@code pick} uses the current fake camera frame
+   * (or still image), {@code pick FILE} uses that image, and {@code pick cancel} returns {@code RESULT_CANCELED}.
+   */
+  private String pickCapture(String arg) {
+    arg = arg.trim();
+    if (arg.equals("cancel")) return answerPick(List.of());
+    Request r = picking;
+    android.graphics.Bitmap frame;
+    if (arg.isEmpty()) {
+      frame = dev.apksim.camera.FakeCamera.captureFrame();
+    } else {
+      Path file = Storage.absolute(arg);
+      if (!Files.isReadable(file)) {
+        return Answers.failed("error: cannot read " + file + " (still waiting, `pick cancel` cancels)");
+      }
+      frame = android.graphics.BitmapFactory.decodeFile(file.toString());
+      if (frame == null) {
+        return Answers.failed("error: cannot decode image " + file + " (still waiting, `pick cancel` cancels)");
+      }
+    }
+    closePicker();
+    picking = null;
+    Uri out;
+    try {
+      out = r.intent().getParcelableExtra(android.provider.MediaStore.EXTRA_OUTPUT, Uri.class);
+    } catch (RuntimeException e) {
+      frame.recycle();
+      deliver(r, Activity.RESULT_CANCELED, null);
+      return Answers.failed("error: could not read EXTRA_OUTPUT: " + e.getMessage());
+    }
+    if (out != null) {
+      try (java.io.OutputStream os = r.requester().getContentResolver().openOutputStream(out)) {
+        if (os == null || !frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, os)) {
+          deliver(r, Activity.RESULT_CANCELED, null);
+          return Answers.failed("error: could not write EXTRA_OUTPUT " + out);
+        }
+      } catch (java.io.IOException | RuntimeException e) {
+        deliver(r, Activity.RESULT_CANCELED, null);
+        return Answers.failed("error: could not write EXTRA_OUTPUT " + out + ": " + e.getMessage());
+      } finally {
+        frame.recycle();
+      }
+      deliver(r, Activity.RESULT_OK, new Intent());
+      return "captured " + out;
+    }
+    int maxSide = 160;
+    float scale = Math.min(1f, (float) maxSide / Math.max(frame.getWidth(), frame.getHeight()));
+    int tw = Math.max(1, Math.round(frame.getWidth() * scale));
+    int th = Math.max(1, Math.round(frame.getHeight() * scale));
+    android.graphics.Bitmap thumb =
+        tw == frame.getWidth() && th == frame.getHeight()
+            ? frame
+            : android.graphics.Bitmap.createScaledBitmap(frame, tw, th, true);
+    if (thumb != frame) frame.recycle();
+    deliver(r, Activity.RESULT_OK, new Intent().putExtra("data", thumb));
+    return "captured thumbnail";
   }
 
   /**
@@ -348,6 +467,7 @@ final class ActivityResults {
 
   private static void deliver(Request r, int code, Intent data) {
     if (r.requester().isDestroyed()) return;
-    shadowOf(r.requester()).receiveResult(r.intent(), code, data);
+    // receiveResult looks up the code by Intent.FilterComparison, which ignores extras.
+    shadowOf(r.requester()).internalCallDispatchActivityResult(r.target(), r.code(), code, data);
   }
 }

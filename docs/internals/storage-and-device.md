@@ -9,7 +9,13 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `work/` is a checkout's state folder; an installed release's is `~/Library/Application Support/apksim` (a space in
   the path; launch.md "State folders"), and data slots and their `.device/` folders are under its `cache/data` the same way.
   `SlotDevice`: what a device keeps outside the app's data, beside the slot in `<slot>.device/`, taken with the slot
-  before Application.onCreate (warm or cold): `sdcard/` is external storage (`/sdcard`, its public folders such as
+  before `Application.attachBaseContext` (`ShadowSimApplication.callAttach` -> `Host.usePersistentDataDir`, warm or
+  cold, together with `Build`/serial, `ANDROID_ID`, and atomic `PackageInfo.firstInstallTime`/`lastUpdateTime` in
+  `<slot>.device/install-time` keyed by the APK's content key (from `apksim.cache`, computed once per process) so files
+  created in `attachBaseContext` land in the slot, restarts of the same build see one install identity, and changing
+  the APK's content advances `lastUpdateTime` without changing `firstInstallTime`; `AppOpsManager` and
+  `RuntimeEnvironment.setFontScale` finish once `mBase` is attached):
+  `sdcard/` is external storage (`/sdcard`, its public folders such as
   Download inside it, mounted; Robolectric's was two temp folders per process, "removed"; the File overloads too:
   `getExternalStorageState(File)` for anything under it, emulated for it and the app's external folder; it is also the framework's first external folder, `UserEnvironment.getExternalDirs`, whose empty list made `Environment.isExternalStorageManager()` throw, and all-files access is its op's default, so that answers false as on a device: `apksim://slot`'s storage line; `SlotDevice.mount` does all of it for a test run too), and `settings.properties`
   the Settings.Global/Secure/System values that differ from the defaults (by the app or `adb shell settings put`;
@@ -256,6 +262,10 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   Not done: `StorageStatsManager`.
 - `ShadowSimActivityManager`: `getMemoryInfo` is a phone sold with 8 GB (7,600 MB in total, about 4,600 less this process' Java heap available, threshold
   216 MB, never `lowMemory`), on every `--device`, not the host's memory: an app on a 64 GB Mac would size its caches for it. The
+  `getProcessMemoryInfo` result has one Debug.MemoryInfo per requested pid. For this process dalvikPss is
+  the same used-heap estimate in KiB, not measured PSS. Other fields and other pids are zero. A background
+  monitor crashed after a minute when the framework returned null instead of an array. DeviceStateTest checks
+  missing and repeated pids and an empty request. The
   `memory` command sends trim callbacks and does not change these figures. `getDeviceConfigurationInfo`: touch screen, keyboard and navigation from
   the system's Configuration (`Device.configuration`; a TV's follow), GLES 3.0, the newest a context here has (`ShadowSimGLES30`; nothing of GLES loads for the question).
   In a running instance `getRunningAppProcesses` and `getMyMemoryState` follow the app (`Host.processState`, issue 1358;

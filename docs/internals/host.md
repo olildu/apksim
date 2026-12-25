@@ -114,6 +114,22 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   activity finishes it and those above it, then makes it again; a no-history activity (FLAG_ACTIVITY_NO_HISTORY or
   android:noHistory) finishes once an opaque start covers it (a see-through one leaves it paused). Not done: one
   stopped later (`home`, or an opaque start over the see-through one), which a device also finishes; `ci-smoke.sh` checks it on `apksim://signin`; an activity that finishes in onCreate, a redirect trampoline, is not arranged in `Host.start`, so the one below stays paused until the pending start's onNewIntent, issue 435: `apksim://signin?strict=1` cancels on a resume with no callback).
+  An activity's `startIntentSender` sends the fill-in intent with the PendingIntent (`StartActivityTest`): Robolectric keeps
+  it for a test to read and starts the activity without it. As there, the flags to set and clear are not applied.
+  On a foreground return directly to the activity that requested a result, Host pauses the child, restarts the
+  caller if stopped, delivers onActivityResult and resumes the caller before stopping and destroying the child,
+  then calls `ShadowSimWindowManagerImpl.focusTop()` if the caller is not finishing so removing any leftover child
+  dialog window through `WindowManagerGlobal` restores focus to the caller.
+  A dialog leaves the caller paused. The old order delivered to a stopped caller after child teardown. A device
+  trace of two successive returns showed onStart, result, onResume, child onDestroy. ShadowSimActivity takes a
+  Parcel copy of result data at finish(), so a later change to nested extras cannot leak into the callback.
+  A caller finishing inside its callback leaves the next resume to the next return. Keep the queued request
+  code and capture the fragment target at start (ApksimResults): Robolectric's receiveResult looks up the
+  last filter-equal intent, so a nested start of the same page changed the outer request code from 105 to 106.
+  The ordering change is limited to a direct return in a running app. Task clearing, cross-app delivery and
+  instrumentation retain their separate paths. See scripts/check-activity-results.py.
+  A device may defer the stop until a window transition ends. Host stops the caller once covered, so a
+  child that finishes during that transition can still see a different sequence (test-app.md, result-fixture).
   The stack is kept as a device's activity manager keeps it (`Host.arrange`, where every
   path that changes it ends: start, finish (of the top or of one below it), `home`/`resume`, configuration changes,
   `recreate`, `process-death`, test runs' launches): the top resumed; below it, while everything above is translucent or floating (a
@@ -324,10 +340,30 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   The request is forgotten before each DOWN, as ViewRootImpl does before each event: one made on a MOVE (a FlutterView makes them) otherwise held for the next gesture,
   whichever view of the window that was on (`native-pace-check.py --case touch`).
 
+- On a Mac, `--jvm -Dapksim.nativeUptime=true` keeps Android uptime close to Darwin
+  `CLOCK_MONOTONIC`, the clock that `clock_a2d` in `native/bionic.c` gives native Android code.
+  `NativeUptime.seed` sets the origin before the process start times. The clock catches up before
+  providers, before Application.onCreate, before `LaunchBroadcasts.send` and the first activity, and
+  on entry to the frame loop. Otherwise time spent preparing the process counts against timers posted
+  during startup or in the first activity's `onCreate`. Before input, Host advances past any lag
+  beyond the time it can replay (idle sleep plus the normal 50 ms catch-up limit). A stall during
+  dispatch stays visible to `idleWait` only while `NativeUptime.lagMs() > MAX_CATCH_UP_MS` (so when
+  uptime is ahead after a fast transition, the excess is still dropped normally instead of replaying
+  in 50 ms steps). The clock never moves backwards. Two side effects: a timer posted after blocking
+  work in the same callback can fire early on the next catch-up, and Darwin's `CLOCK_MONOTONIC`
+  counts host sleep so pending timers fire on wake (Android's `uptimeMillis` excludes deep sleep).
+  Default launches, Linux and instrumentation retain their usual time base.
+  This is an opt-in cold launch setting. `scripts/native-uptime-check.sh` checks process start,
+  a slow `Application.onCreate` followed by an activity `postDelayed`, an Application deadline and
+  time after a 750 ms main-thread stall (with an upper bound in default mode proving stalled time is
+  still dropped). After a stall, time beyond the normal catch-up window is advanced in one step.
+  Frames missed during that time are not replayed.
+
 ## Rules
 - Robolectric's looper clock has **1 ms resolution and drops fractions**. Always advance by whole ms (see
   `Host.run`).
-- **Nothing but Host's loop may move the clock in a running instance.** Robolectric's SystemClock.sleep moves it by
+- **Nothing but Host's loop may move the clock in a running instance** (except the opt-in `-Dapksim.nativeUptime=true`
+  startup catch-ups before providers, `Application.onCreate`, broadcasts/first activity, and loop entry). Robolectric's SystemClock.sleep moves it by
   the time asked and returns at once, from any thread; Host never gives that time back, so app timers fire early by
   as much, and a worker polling with SystemClock.sleep raced the clock minutes ahead (an app's 10-minute inactivity
   CountDownTimer fired after ~30 s, most likely this). `ShadowRealSleep` makes it a real sleep outside test runs; on the main thread it also moves the clock by the time

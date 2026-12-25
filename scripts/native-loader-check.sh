@@ -24,13 +24,25 @@ run() {  # NAME CLASSES [instrument.py options] -- [apksim options]
   echo "== $name"
   python3 "$ROOT/scripts/instrument.py" "$APP" "$TEST" --xml "$OUT/$name.xml" -e class "$classes" "$@" || fail=1
 }
+echo "== receive source addresses"
+clang -O2 "$ROOT/testapks/loader-fixture/recvaddr.c" -o "$OUT/recvaddr"
+"$OUT/recvaddr" "$ROOT/work/runtime/libelfloader.dylib" || fail=1
 echo "== tmpfile and thread signal masks"
 clang -O2 "$ROOT/scripts/native-tmpfile-check.c" -o "$OUT/tmpfile-check"
 APKSIM_TMPFILE_DIR="$OUT" DYLD_INSERT_LIBRARIES="$ROOT/work/runtime/libdevicepaths.dylib" "$OUT/tmpfile-check" || fail=1
+echo "== path errors"
+clang -O2 "$ROOT/testapks/loader-fixture/patherrno.c" -o "$OUT/patherrno"
+mkdir "$OUT/patherrno-dir"
+"$OUT/patherrno" "$ROOT/work/runtime/libelfloader.dylib" "$OUT/patherrno-dir" || fail=1
 echo "== stubs and the census"
 python3 "$ROOT/scripts/native-stubs-check.py" > "$OUT/stubs.txt" || { grep -v '^ok: ' "$OUT/stubs.txt" || true; fail=1; }
 run default "$LOADER,dev.apksim.composeapp.NativeBitmapTest,dev.apksim.composeapp.DexLoadingTest,dev.apksim.composeapp.ProcFilesTest,dev.apksim.composeapp.CaFolderTest,dev.apksim.composeapp.TimeZoneFileTest,dev.apksim.composeapp.InotifyTest,dev.apksim.composeapp.NativeLogTest"
+"$ROOT/scripts/native-far-check.sh" || fail=1
+echo "== resource limit buffers"
+clang -O2 "$ROOT/testapks/loader-fixture/limits.c" -o "$OUT/limits"
+"$OUT/limits" "$ROOT/work/runtime/libelfloader.dylib" || fail=1
 run moved "$LOADER" -- --move-shared-data
+"$ROOT/scripts/native-irelative-check.sh" || fail=1
 # In the sandbox of `apksim beam`, where a region's file can be made in the scratch folder alone. What the test app's
 # listener writes goes to a folder named as a beamed app's data slot, which may be written too.
 SLOT="${APKSIM_HOME:-$ROOT/work}/cache/data/native-check"
@@ -40,11 +52,15 @@ rm -rf "$SLOT"
 LC_ALL=fr_FR.UTF-8 run french "$LOADER#localeFunctionsAreAndroids,$LOADER#globAndOtherHostFunctionsAreAndroids"
 run skipped "$LOADER#aSkippedLibraryIsALinkErrorNamingItsEntry" -e skipLibrary true -- --skip-library pagefixtureskipped
 run fallthrough "$LOADER#theFallthroughSwitchBindsTheHostsFunctions" -- --jvm -Dapksim.nativeFallthrough=true
+clang -O2 "$ROOT/testapks/loader-fixture/tiocoutq.c" -o "$OUT/tiocoutq"
+"$OUT/tiocoutq" "$ROOT/work/runtime/libelfloader.dylib" || fail=1
 # Descriptors that go between Java and native code: who closes them.
 run descriptors "dev.apksim.composeapp.DescriptorOwnershipTest"
 # Os.chown, fchmod and the extended attributes, which on a Mac are the JDK's over macOS's own (FileAttributes).
 FRAMEWORK=dev.apksim.composeapp.FrameworkNativesTest
 run attributes "$FRAMEWORK#chownTakesOnlyTheAppsOwnIds,$FRAMEWORK#fchmodAppliesTheMode,$FRAMEWORK#extendedAttributesAreKeptWithTheFile,$FRAMEWORK#apksimsMarkOnAPushedFileIsNotTheApps"
+clang -O2 "$ROOT/testapks/loader-fixture/ioerrno.c" -o "$OUT/ioerrno"
+"$OUT/ioerrno" "$ROOT/work/runtime/libelfloader.dylib" || fail=1
 # android.system.Os on files, memory and descriptors: a Mac's error numbers, flags and structs in Linux's (Libc, OsFiles, OsMemory).
 OS=dev.apksim.composeapp
 run os "$OS.OsFilesTest,$OS.OsMemoryTest,$OS.OsDescriptorsTest"

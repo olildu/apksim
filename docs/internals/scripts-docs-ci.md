@@ -4,6 +4,8 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Layout notes
+- `scripts/check-activity-results.py` (by hand, built runtime and Android SDK 36) builds a small APK and checks
+  nested result delivery, window focus and finish-time snapshots in a headless instance. See test-app.md, “Test APKs”.
 - `scripts/aaudio-output-check.sh` (Mac, default output device) checks PCM16 and float callback output, mono and stereo
   channel masks, mute, pause, flush and restart. `scripts/aaudio-launch-check.sh` (Mac, built runtime, Android SDK 35,
   build-tools 36 and NDK r27) builds a small JNI APK and checks the SDK property, `dlopen` and `dlsym` on cold and
@@ -126,8 +128,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Start flags to launcher arguments, FATAL lines, Wipe Data, uninstall's pid check; see "adb device"), `check-exit-statuses.sh` (`--timeout` 124, the ANR watchdog 11 and what must not trip it, docs/exit-statuses.md, and why a library did not load in the exit line of a later crash, which ci-smoke's app leg checks too; the
   docker part is in `ci-smoke.sh`'s exit section),
   `second-touch-check.sh` (manual: SDK 35 and build-tools 36, headless pointer order and ignored contacts),
-  `check-translator.sh` (runs `FrameTimerClockCheck.java` for busy and idle projections, then
+  `check-translator.sh` (runs `FrameTimerClockCheck.java` for busy and idle projections, EnumLookupCheck.java for sibling and installed enum lookup, then
   translates and runs `testapks/translator-fixture`, the `monitors-*` ones again with line numbers and D8's debug one with `--coverage`'s counters, see "Instrumentation tests"),
+  `native-uptime-check.sh` (manual, macOS with Android SDK 35 and build-tools 36, checks Android process
+  start times against the native clock, an Application.onCreate deadline and recovery after a 750 ms main-thread stall with the switch off and on),
   `worker-timer-check.sh` (manual, Android SDK 35 and build-tools 36: starts an APK headless and checks
   worker deadlines during a normal Host turn),
   `class-cache-key-check.py` (CI quick check: the translator and the classes the class cache's key covers use nothing
@@ -443,6 +447,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   issue 1053; no table either),
   `shadow-check.py` (on a Mac only, by hand, starts its own two instances: a blurred path shadow and a hardware layer that did not
   change are not drawn again, and look as stock HWUI draws them, on `testapks/shadow-fixture`; rendering.md "What HWUI's CPU pipeline drew again"),
+  `picture-check.py` (the same way: after each step on `testapks/picture-fixture` the screen is what stock HWUI draws, and a
+  TextureView's new picture was repainted alone where nothing else shows it),
   `hwui-patch-check.py` (CI quick check: the HWUI in `work/lib` is the build `native/hwuipatch.c` was checked against),
   `make-media.sh` (test clips), `make-signing-fixtures.sh` (the signed APKs of `VerifiedSigningInfoTest`, by apksigner; it prints the certificate digests the test needs), `docker-build.sh` and `ci-smoke.sh` (Linux image, CI; the image's build stage itself checks `libvtdecoder.so` on a clip per codec, media.md, and `libh264enc.so` with `native/linux/h264enc_bench.c --selftest`: keyframes only when asked, every frame decoding at once, the PSNR floor, the conversion against its reference, opening at 20000 and 100000 kbps, only JNI exports and no OpenH264 or FFmpeg linked; serve-and-beam.md "Linux encoder";
   `libvp9enc.so` with `vp9enc_check.c`; `libaudioenc.so` with `native/linux/opusenc_check.c`: a tone per channel decoded
@@ -1017,7 +1023,7 @@ minutes or so with the APKs cached (an estimate), and for its turn in the queue:
 
 `scripts/wear-check.sh APK OUT [IMAGE]` drives a round watch without plugins, checks the visible
 rows after rotary input and compares the PNG before ambient with the restored frame, then enters ambient with each display
-flag, both and neither, and with other flags behind the home screen. It also runs the modern activity when the runtime includes AmbientManager, and `scripts/health-services-check.sh` (health-services.md). It is `ci-smoke.sh`'s
+flag, both and neither, and with other flags behind the home screen. It also runs the modern activity when the runtime includes AmbientManager, and `scripts/health-services-check.sh` (health-services.md) and `scripts/wear-weather-check.sh` (wear-weather.md). It is `ci-smoke.sh`'s
 part `wear`, beside `minified` in `linux-minified` and in the `linux-arm64` `app` leg, which require the app with
 `SMOKE_WEAR=required`. The CI `minified` job builds it (kept in Actions' cache under a hash of `testapks/wearapp`) and
 uploads it as `wearapp`: in `build` and the `app` leg, every other leg would wait for it. It is a Gradle project of its

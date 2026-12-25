@@ -530,6 +530,8 @@ public class SimRunner extends RobolectricTestRunner {
       if (isLoaded(loader, "dev.apksim.ExternalBinders")) ExternalBinders.clear();
       if (Main.HAS_PLUGINS) ServicePlugins.closeAll();
       if (isLoaded(loader, "dev.apksim.wear.HealthServices")) dev.apksim.wear.HealthServices.reset();
+      if (isLoaded(loader, "dev.apksim.wear.Weather")) dev.apksim.wear.Weather.reset();
+      if (isLoaded(loader, "dev.apksim.wear.WatchState")) dev.apksim.wear.WatchState.reset();
       if (isLoaded(loader, "com.google.android.wearable.compat.WearableActivityController")) {
         com.google.android.wearable.compat.WearableActivityController.reset();
       }
@@ -766,11 +768,13 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.media.session.MediaSessionManager", "dev.apksim.VolumeKeys$ShadowSimMediaSessionManager", "0"},
       {"android.net.wifi.WifiManager", "dev.apksim.SimWifi$ShadowSimWifiManager", "0"},
       {"android.app.JobSchedulerImpl", "dev.apksim.ShadowSimJobScheduler", "0"},
+      {"android.os.FileObserver", "dev.apksim.ShadowSimFileObserver", "0"},
       {"android.os.Process", "dev.apksim.ShadowSimProcess", "0"},
       {"android.app.NotificationManager", "dev.apksim.ShadowSimNotificationManager", "0"},
       {"android.app.AlarmManager", "dev.apksim.TimeZones$ShadowSimAlarmManager", "0"},
       {"android.os.PowerManager", "dev.apksim.Thermal$ShadowSimPowerManager", "0"},
       {"android.compat.Compatibility", "dev.apksim.CompatShadows$ShadowSimCompatibility", "0"},
+      {"android.text.format.Time$TimeCalculator", "dev.apksim.ShadowSimTimeCalculator", "0"},
       {"android.util.Log", "dev.apksim.LogTags$ShadowSimLog", "0"},
       {"android.app.compat.CompatChanges", "dev.apksim.CompatShadows$ShadowSimCompatChanges", "0"},
       {"android.hardware.SensorManager", "dev.apksim.Sensors$ShadowSimSensorManager", "0"},

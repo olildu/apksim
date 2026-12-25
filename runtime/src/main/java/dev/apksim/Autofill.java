@@ -166,7 +166,8 @@ final class Autofill {
       return;
     }
     List<Nodes.Node> all = new ArrayList<>();
-    Nodes.walk(roots, all::add);
+    // A page can copy the app's labels. It must supply neither fields nor labels nor the submit button.
+    Nodes.walk(roots, v -> !(v instanceof android.webkit.WebView), all::add);
     Map<String, Nodes.Node> found = new LinkedHashMap<>();
     StringBuilder texts = new StringBuilder();
     for (String key : fields.keySet()) {

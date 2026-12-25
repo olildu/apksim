@@ -62,14 +62,19 @@ same names, with each phone's punch-hole camera reported to the app as its displ
     (default interval 20 ms; two minutes at most in all).
 - **Ambient mode:** `ambient on|off` (`ambient on burnin lowbit` for a display that asks for burn-in protection or low-bit drawing) enters it through a stand-in `com.google.android.wearable` library and Wear Compose's `rememberAmbientModeManager()`.
 - **Health Services:** `MeasureClient` works, and measures the heart rate that `sensor heart-rate 72` sets
-    (`off`: no reading). `ExerciseClient` tracks a workout with steps from `sensor steps +N`, distance from `location run` or
+    (`off`: no reading). `sensor worn no` takes the watch off the wrist: the off-body sensor
+    (`TYPE_LOW_LATENCY_OFFBODY_DETECT`) reports it, and the heart rate stops until `sensor worn yes`.
+    `ExerciseClient` tracks a workout with steps from `sensor steps +N`, distance from `location run` or
     `whs distance METRES`, and calories from `whs calories KCAL`; `whs` prints it.
     `whs speed 2.5`, `whs cadence 160`, `whs elevation 47` and `whs vo2max 48` set what it reads. `whs auto-pause` and
     `whs auto-resume` stop and continue it as the watch does, and `whs other-app running` is a workout in another app. `whs lacks heart-rate gps` is
-    a watch without those sensors (`nothing` gives them back). `whs heart-rate off-body` is a watch that is
-    not worn, and `whs gps no-gnss` one without a satellite fix (`auto` ends either).
+    a watch without those sensors (`nothing` gives them back). `whs heart-rate off-body` is one that Health Services
+    alone takes for not worn, and `whs gps no-gnss` one without a satellite fix (`auto` ends either).
     `PassiveMonitoringClient` tells a callback or a listener service the same values, floors (`whs floors N`), the day's
     totals and daily goals, and whether the wearer exercises, sleeps (`whs asleep`) or fell (`whs fall`).
+- **Steps and goal:** `watch` says whether the watch is worn, the heart rate, the steps and the step goal, and `watch step-goal 8000` sets the goal (10000 at launch).
+- **Weather:** a client of Wear OS's weather provider gets a fixed fair day. `watch weather rain temp 8` changes it, `watch weather hour 3 snow` and
+    `watch weather day 1 cloudy high 12 low 5` set the forecast, and `watch weather off` answers that there is none. Nothing is fetched.
 - **Tiles** (from a source checkout, after `scripts/build-tile-host.sh`): `tile list` names the app's tiles and `tile show COMPONENT` draws one as a watch does. Taps, screenshots and `nodes` work on it, and an activity it opens goes above it. `tile` says whether it is shown or why not, `tile refresh` asks for it again, `tile remove` takes it away as the user can. Start with `--no-activity` to run the tile alone.
 - **Watch face and apps:** with `--launcher`, `home`, Back on the last screen and the crown's button lead to a watch face and a list of
     the app's launcher activities, which can be tapped, scrolled and read as any screen. `key STEM_PRIMARY` then goes to the
@@ -314,6 +319,12 @@ a front one (`1`) in `CameraManager`.
     and 640x480. `--camera-sizes WxH[,WxH...]` lists exactly the sizes named instead.
 - **Frames:** opening a camera needs the `CAMERA` permission. Camera2 sessions and CameraX (`Preview`,
     `ImageAnalysis`, `ImageCapture`) get 30 fps frames of a moving test pattern, or of the still `IMAGE`.
+- **Taking a photo with another app:** `ACTION_IMAGE_CAPTURE` (`ActivityResultContracts.TakePicture`) shows a
+    "Take photo / Cancel" dialog over the app and also accepts the `pick` command: `pick` uses the still image at its
+    own size (or the camera's largest size turned to the display), `pick FILE` uses an image and `pick cancel` cancels.
+    Apps that declare `CAMERA` in their manifest without holding it get a `SecurityException`. EXIF orientation is not
+    applied to `pick FILE`, a capture wrapped in `Intent.createChooser` is still cancelled, and recording a video this
+    way is not supported.
 - **While the app runs:** the `camera pattern|image PATH|off` command and Features > Camera switch the source.
     `off` gives black frames, as Android's camera privacy toggle does.
 

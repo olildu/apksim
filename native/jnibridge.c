@@ -15,6 +15,7 @@
 #include "elfloader.h"
 #include "jniclasses.h"
 #include "jninames.h"
+#include "jniload.h"
 
 uint64_t aapcs_gr(void *v);
 double aapcs_fp(void *v);
@@ -144,6 +145,22 @@ uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
   if ((family == CALL_METHOD || family == CALL_NONVIRTUAL) && offset < 2 && jni_names_loads(mid) &&
       jni_names_load(env, (jobject)r->x[1], mid, family == CALL_NONVIRTUAL, args, &found)) {
     return (uint64_t)found;
+  }
+  if (family == CALL_STATIC && offset < 2 && mid == jni_load.system_map)
+    return (uint64_t)jni_orig->CallStaticObjectMethodA(env, jni_load.natives, jni_load.map, args);
+  if ((family == CALL_METHOD || family == CALL_NONVIRTUAL) && offset / 3 == 9) {
+    jmethodID target = runtime_load_target(mid);
+    if (target) {
+      jni_orig->CallStaticVoidMethodA(env, jni_load.natives, target, args);
+      return 0;
+    }
+  }
+  if (family == CALL_STATIC && offset / 3 == 9) {
+    jclass cls = (jclass)r->x[1];
+    if (jni_redirect_load(&cls, &mid)) {
+      jni_orig->CallStaticVoidMethodA(env, cls, mid, args);
+      return 0;
+    }
   }
   void *a_fn = table[idx - offset % 3 + 2];
   if (family == NEW_OBJECT) {
@@ -429,6 +446,7 @@ static void install_table(JNIEnv *env, jclass cls) {
   copy->CallObjectMethodA = s_call_object_method_a;
   copy->CallNonvirtualObjectMethodA = s_call_nonvirtual_object_method_a;
   copy->RegisterNatives = s_register_natives;
+  jni_load_install(env, copy);
   jni_classes_install(env, cls, copy);
   (*jvmti)->SetJNIFunctionTable(jvmti, copy);
 }
@@ -457,6 +475,12 @@ JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetFallthrough(JNIEnv *en
   native_fallthrough = on;
 }
 
+JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetSyslibDir(JNIEnv *env, jclass c, jstring jdir) {
+  (void)c;
+  const char *dir = jdir ? (*env)->GetStringUTFChars(env, jdir, NULL) : NULL;
+  elf_set_syslib_dir(dir);
+  if (dir) (*env)->ReleaseStringUTFChars(env, jdir, dir);
+}
 JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space) {
   if (!jt_alt_ready) jt_alt_install();  // initializers and JNI_OnLoad run ELF code on this thread
   install_table(env, c);

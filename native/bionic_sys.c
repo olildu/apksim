@@ -201,7 +201,7 @@ typedef struct { uint64_t cur, max; } ARlimit;
 #define A_INFINITY (~0ULL)
 static uint64_t limit_d2a(rlim_t v) { return v == RLIM_INFINITY ? A_INFINITY : v; }
 static rlim_t limit_a2d(uint64_t v) { return v >= RLIM_INFINITY ? RLIM_INFINITY : v; }
-static int s_getrlimit(int resource, ARlimit *a) {
+static int read_limit(int resource, ARlimit *a) {
   if (resource < 0 || resource > 15) return fail(EINVAL);
   int r = resource_a2d(resource);
   struct rlimit h = {RLIM_INFINITY, RLIM_INFINITY};  // Linux's others (locks, signals, priorities): no limit
@@ -209,8 +209,16 @@ static int s_getrlimit(int resource, ARlimit *a) {
   *a = (ARlimit){limit_d2a(h.rlim_cur), limit_d2a(h.rlim_max)};
   return 0;
 }
-static int s_setrlimit(int resource, const ARlimit *a) {
-  if (resource < 0 || resource > 15) return fail(EINVAL);
+static int copy_limit(ARlimit *a, ARlimit out) {
+  // Copy through the kernel. A bad guest pointer must not fault the JVM.
+  if (mach_vm_write(mach_task_self(), (mach_vm_address_t)a, (vm_offset_t)&out, sizeof out)) return fail(EFAULT);
+  return 0;
+}
+static int s_getrlimit(int resource, ARlimit *a) {
+  ARlimit out;
+  return read_limit(resource, &out) ? -1 : copy_limit(a, out);
+}
+static int apply_limit(int resource, const ARlimit *a) {
   int r = resource_a2d(resource);
   if (r < 0) return 0;
   struct rlimit h = {limit_a2d(a->cur), limit_a2d(a->max)};
@@ -226,11 +234,39 @@ static int s_setrlimit(int resource, const ARlimit *a) {
 }
 static int s_prlimit(int pid, int resource, const ARlimit *set, ARlimit *old) {
   if (pid && pid != getpid()) return fail(EPERM);
-  if (old && s_getrlimit(resource, old)) return -1;
-  return set ? s_setrlimit(resource, set) : 0;
+  if (resource < 0 || resource > 15) return fail(EINVAL);
+  // Snapshot the input before returning the old limits. The two pointers can alias.
+  ARlimit in;
+  mach_vm_size_t got;
+  if (set && (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)set, sizeof in,
+                                      (mach_vm_address_t)&in, &got) || got != sizeof in)) return fail(EFAULT);
+  if (set && in.cur > in.max) return fail(EINVAL);
+  // Linux copies out the saved pair only after a successful update, even for aliasing pointers.
+  ARlimit out;
+  if (old && read_limit(resource, &out)) return -1;
+  if (set && apply_limit(resource, &in)) return -1;
+  return old ? copy_limit(old, out) : 0;
+}
+static int s_setrlimit(int resource, const ARlimit *a) {
+  if (resource < 0 || resource > 15) return fail(EINVAL);
+  if (!a) return fail(EFAULT);
+  return s_prlimit(0, resource, a, NULL);
 }
 
 // ---------------------------------------------------------------- files
+// Keep the Android errno in sync for plain path calls as for their *at counterparts.
+// Call the original entry points so the Mac's device-path interposers still see them.
+static int s_mkdir(const char *p, unsigned mode) { return result(mkdir(p, (mode_t)mode)); }
+static int s_rmdir(const char *p) { return result(rmdir(p)); }
+static int s_unlink(const char *p) { return result(unlink(p)); }
+static int s_rename(const char *p, const char *q) { return result(rename(p, q)); }
+static int s_link(const char *p, const char *q) { return result(link(p, q)); }
+static int s_symlink(const char *target, const char *p) { return result(symlink(target, p)); }
+static ssize_t s_readlink(const char *p, char *b, size_t n) {
+  ssize_t r = readlink(p, b, n);
+  if (r < 0) bionic_set_errno(errno);
+  return r;
+}
 static int at_fd(int fd) { return fd == -100 ? AT_FDCWD : fd; }
 static int at_flags(int a) {
   return (a & 0x100 ? AT_SYMLINK_NOFOLLOW : 0) | (a & 0x400 ? AT_SYMLINK_FOLLOW : 0);
@@ -429,6 +465,8 @@ void *sys_lookup(const char *name) {
       E("gettimeofday", s_gettimeofday), E("getrusage", s_getrusage),
       E("getrlimit", s_getrlimit), E("getrlimit64", s_getrlimit), E("setrlimit", s_setrlimit), E("setrlimit64", s_setrlimit),
       E("prlimit", s_prlimit), E("prlimit64", s_prlimit),
+      E("mkdir", s_mkdir), E("rmdir", s_rmdir), E("unlink", s_unlink), E("rename", s_rename),
+      E("link", s_link), E("symlink", s_symlink), E("readlink", s_readlink),
       E("unlinkat", s_unlinkat), E("mkdirat", s_mkdirat), E("faccessat", s_faccessat), E("fchmodat", s_fchmodat),
       E("fchownat", s_fchownat), E("linkat", s_linkat), E("symlinkat", s_symlinkat), E("renameat", s_renameat),
       E("readlinkat", s_readlinkat), E("utimensat", s_utimensat), E("futimens", s_futimens), E("msync", s_msync),

@@ -506,7 +506,7 @@ final class FlightRecorder {
       "rotate", "animscale", "memory", "home", "resume", "lock", "unlock", "open", "push", "permission", "location",
       "biometrics", "recreate", "process-death", "keyboard", "clock", "timezone", "bluetooth", "notifications", "jobs",
       "pick", "clipboard", "paste", "bars", "thermal", "restart", "network", "ambient", "camera", "mic", "sensor", "health", "screenreader",
-      "tile", "whs", "launcher");
+      "tile", "whs", "launcher", "watch");
 
   /** A control command (or menu item) about to run (main thread): kept if a replay must repeat it. */
   static void commandRan(String[] a) {
@@ -517,6 +517,7 @@ final class FlightRecorder {
     if (a[0].equals("launcher") && (a.length == 1 || a[1].equals("status"))) return;  // a query
     if (a[0].equals("tile") && (a.length == 1 || a[1].equals("status") || a[1].equals("list"))) return;  // queries
     if ((a[0].equals("ambient") || a[0].equals("whs")) && a.length == 1) return;  // the status query
+    if (a[0].equals("watch") && (a.length == 1 || a.length == 2 && a[1].equals("weather"))) return;  // the status query
     if ((a[0].equals("jobs") || a[0].equals("notifications")) && a.length == 1) return;  // listings
     // The system shell's: hearing of changes and reading them change nothing the app sees.
     if (a[0].equals("notifications") && (a[1].equals("watch") || a[1].equals("shell"))) return;
@@ -567,7 +568,7 @@ final class FlightRecorder {
       if (f != null) {
         if (f instanceof TextView tv) {
           pw = password(tv);
-        } else if (f.getAccessibilityNodeProvider() != null) {
+        } else if (!(f instanceof android.webkit.WebView) && f.getAccessibilityNodeProvider() != null) {  // a page is asked below: its tree may be a step behind
           // Compose: the focused editable node of the semantics tree. Asked for directly first (one node), else the
           // whole tree is walked.
           android.view.accessibility.AccessibilityNodeInfo n =

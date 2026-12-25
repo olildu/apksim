@@ -589,7 +589,7 @@ final class DeviceControls {
   }
 
   /** The animator duration scale, as the system sets it: ValueAnimator's for Views, the global setting for Compose. */
-  static void setAnimatorScale(Application app, float scale) {
+  static void setAnimatorScale(android.content.Context app, float scale) {
     ValueAnimator.setDurationScale(scale);
     Settings.Global.putFloat(app.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, scale);
     app.getContentResolver().notifyChange(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), null);
@@ -620,6 +620,17 @@ final class DeviceControls {
         Activity top = stack.isEmpty() ? null : stack.peek().get();
         return "app " + app.getResources().getConfiguration() + " [isScreenRound=" + app.getResources().getConfiguration().isScreenRound()
             + "]" + (top == null ? "" : " | activity " + top.getResources().getConfiguration());
+      }
+      case "info" -> {
+        // info: the device and what is on it as KEY=VALUE words, for a program (`device` and `config` are for people). A
+        // name can have spaces, so it comes last.
+        Configuration now = app.getResources().getConfiguration();
+        Device d = Device.current();
+        return "width=" + w + " height=" + h + " density=" + app.getResources().getDisplayMetrics().density + " rotation=" + rotation * 90
+            + " round=" + now.isScreenRound() + " night=" + isNight() + " fontScale=" + now.fontScale + " locales=" + now.getLocales().toLanguageTags()
+            + " api=" + android.os.Build.VERSION.SDK_INT + " package=" + app.getPackageName()
+            + " activity=" + (stack.isEmpty() ? "none" : stack.peek().get().getClass().getName())
+            + " behind=" + (hiddenBy == null ? "none" : hiddenBy) + " kind=" + d.kind() + " name=" + d.name();
       }
       case "clock" -> {
         // clock [ISO|epoch-ms|real]: the wall clock the app sees starts at that instant and runs on (SimClock)
@@ -845,6 +856,10 @@ final class DeviceControls {
         });
         return told[0] ? "ok" : "ok (no activity has ambient mode enabled)";
       }
+      case "watch" -> {
+        // watch [step-goal N | weather ...]: what a watch knows of its wearer, and the weather (dev.apksim.wear.WatchState).
+        return dev.apksim.wear.WatchState.command(a);
+      }
       case "tile" -> {
         // tile [status | list | show COMPONENT | refresh | remove]: a Wear OS tile of the app's, drawn as a watch draws it (WearTiles).
         return WearTiles.command(app, intent -> {
@@ -855,7 +870,7 @@ final class DeviceControls {
         }, a);
       }
       case "sensor" -> {
-        // sensor [list|accel X Y Z|gyro X Y Z|tilt P R|shake|light LUX|proximity near|far|steps N|heart-rate BPM|NAME off|on]: Sensors.
+        // sensor [list|accel X Y Z|gyro X Y Z|tilt P R|shake|light LUX|proximity near|far|steps N|heart-rate BPM|worn yes|no|NAME off|on]: Sensors.
         // Events are posted to each listener's own looper, so a listener's exception is that looper's, not this command's.
         return Sensors.command(a);
       }

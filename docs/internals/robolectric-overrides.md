@@ -225,7 +225,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   (`throwException`, `subscriptionList`), and `ShadowTelecomManager` (`accounts`). Re-check those field names at every
   Robolectric upgrade (`PermissionGuardsTest`, `Target28Test`).
 - `org.robolectric.android.controller.ActivityController` (apksim's copy of Robolectric 4.18.1's, ahead of it on the
-  class path), four changes. First, a configuration change that recreates an activity no longer calls `System.gc()`.
+  class path), five changes. First, a configuration change that recreates an activity no longer calls `System.gc()`.
   Robolectric collects there after destroying the old activity (its activities share one base context, and
   it wants AppCompat's weak per-context caches flushed so tests do not depend on when a collection last ran): a full
   stop-the-world collection inside every rotation, appearance, locale or font-scale change, for each activity of the
@@ -247,7 +247,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   system's side of a finish, recreate or start now when none is in progress, else posts it once the outermost one
   ends: a main-thread park inside onStop ran apksim's posted finish between `ActivityScenario.close`'s stop and
   destroy (instrumentation-tests.md, `FinishLifecycleTest`). Fourth, `pause`, `stop` and `destroy` do nothing to an
-  activity that is destroyed already. At an upgrade: re-apply all four (the comment at the top of the file lists them).
+  activity that is destroyed already. Fifth,
+  `windowFocusChanged` leaves the focus with a dialog the activity showed in onCreate or onResume, before its own window
+  was added: that dialog is above the window (`Host.stackSubWindows`, `DialogFocusTest`). At an upgrade:
+  re-apply all five (the comment at the top of the file lists them).
 - `org.robolectric.res.android.CppAssetManager2` (apksim's copy of Robolectric 4.18.1's, ahead of it on the class
   path) and `ResourceHits`: two hook lines (`GetResource`, and `GetBag(int, List)` before its cache) record every
   resource id the framework resolves, for the `deps resources` command and `crawl.py --record-deps`. Off unless
@@ -529,14 +532,13 @@ Android's: SAX over `ExpatParser`, DOM over KXmlParser and `org.apache.harmony.x
   JDK's. With `APKSIM_FLAT_FRAMEWORK=0` the framework's own calls and `setXIncludeAware(false)` would be the JDK's and
   SAX would lack its natives; no app starts in that mode now (`MessageQueue`'s initializer fails before the app's code).
 
-Public API that still fails so, seen in a probe of 2026-12-21, no issue yet:
-
-- `android.util.TimeUtils.getTimeZone` and `getTimeZoneIdsForCountryCode`: `com.android.i18n.util.Log`, reporting that the
-  time zone module's files are missing. The log alone would not help: without the files `android.text.format.Time` fails
-  too, in its constructor (NullPointerException in `com.android.i18n.timezone.ZoneInfoDb`). Nor would the files alone:
-  `ZoneInfoDb` maps `tzdata` with `Os.mmap`, which works (`OsMemory`), but reads the mapping through the `peek`
-  natives of `com.android.i18n.timezone.internal.Memory`, whose 22 have no answer (read in the bytecode, not run). It
-  needs both: the files, and those natives (or a `MemoryMappedFile` and iterator on a ByteBuffer).
+- `android.text.format.Time`: without the device's mapped tzdata, even its constructor failed in
+  `ZoneInfoDb.getBufferIterator`. `ShadowSimTimeCalculator` supplies the zone data from ICU4J for WallTime's
+  signed 32-bit seconds, including recurring transitions and the starting offset. The framework still converts
+  wall times and instants. Unknown IDs fall back to GMT. `LegacyTimeTest` checks a DST boundary and a 45-minute
+  offset. ICU's zone database can differ from a device's.
+- Still missing: the time zone module's country files for `android.util.TimeUtils.getTimeZone` and
+  `getTimeZoneIdsForCountryCode`. This does not implement `ZoneInfoDb` in general.
 
 `com.android.org.conscrypt.NativeCrypto` has the most such methods, and the probe found no public API that gets to one:
 `X509TrustManagerExtensions` and `SSLSockets` are shadowed; `SSLEngines` takes Conscrypt's engines only, and those here are
@@ -598,3 +600,12 @@ first call on the manager then crashed. The answers below were compared with an 
   nothing through `onCheckIsTextEditor` (as Flutter's view), a dialog's field and a view that goes.
   *Not as a device*: `showSoftInput` answers true, and counts the keyboard as asked for, for a view that is not served; View's
   `onInputConnectionOpenedInternal`, which a bound input method leads to, is not called (EditText uses it for pictures an input method inserts).
+
+### Watches with missing parents
+
+ShadowSimFileObserver retries Robolectric's registration without a directory that raised a
+FileSystemException. A missing /data otherwise ended a secondary process in attachBaseContext.
+ShadowFileObserver 4.18.1 keys watchedDirectories by path string and registers the directories
+before starting the watcher thread. Check both assumptions on upgrades. FileObserverTest checks
+a valid sibling still delivers CREATE and a later start retries a missing parent. This does not add event
+kinds or shorten the host's polling interval.

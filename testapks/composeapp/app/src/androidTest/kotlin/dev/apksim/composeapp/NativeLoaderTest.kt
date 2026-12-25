@@ -72,14 +72,36 @@ class NativeLoaderTest {
     assertEquals(30, DepJavaFixture.grandValue())
     assertEquals(1, DepJavaFixture.shadowedValue())
     assertEquals(30, DepJavaFixture.dlsymHandleDep())
-    assertEquals(true, DepJavaFixture.childOnLoadRan)
+    assertTrue(DepJavaFixture.childOnLoadRan)
+    // A failed JNI request must leave the exception for the caller and allow the next load.
+    assertThrows(UnsatisfiedLinkError::class.java) { DepJavaFixture.reload("missing_depjava_fixture", false) }
+    DepJavaFixture.reload("depjavaparent", false)
+    assertThrows(UnsatisfiedLinkError::class.java) { DepJavaFixture.tailLoad("missing_depjava_fixture", false) }
+    DepJavaFixture.tailLoad("depjavaparent", false)
+    DepJavaFixture.tailRuntimeLoad("depjavaparent", false)
+    val dir = InstrumentationRegistry.getInstrumentation().targetContext.applicationInfo.nativeLibraryDir
+    for (form in 0..2) assertEquals("libdepjavaparent.so", DepJavaFixture.mapped("depjavaparent", form))
+    val so = File(dir, DepJavaFixture.mapped("depjavaparent", 2))
+    if (so.isFile) {
+      DepJavaFixture.reload(so.absolutePath, true)
+      DepJavaFixture.tailLoad(so.absolutePath, true)
+      DepJavaFixture.tailRuntimeLoad(so.absolutePath, true)
+    }
   }
 
   // Loading a dependent library afterwards must not re-bind an already-loaded dependency's Java_* export over a
   // function registered via RegisterNatives in that dependency's JNI_OnLoad. The dependent library has its own JNI_OnLoad:
   // else the dependency's would run again and register the function anew.
+  // libdepjavareg.so also registers a tail-calling native on DepJavaFreshTail from JNI_OnLoad without initializing it.
   @Test fun rebindingDependencyDoesNotOverwriteRegisterNatives() {
     DepJavaFixture.loadReg()
+    assertFalse("RegisterNatives initialized DepJavaFreshTail", DepJavaFixture.freshTailInitialized)
+    assertThrows(UnsatisfiedLinkError::class.java) { DepJavaFreshTail.tailLoad("missing_depjava_fixture", false) }
+    assertTrue(DepJavaFixture.freshTailInitialized)
+    DepJavaFreshTail.tailLoad("depjavareg", false)
+    val dir = InstrumentationRegistry.getInstrumentation().targetContext.applicationInfo.nativeLibraryDir
+    val so = File(dir, System.mapLibraryName("depjavareg"))
+    if (so.isFile) DepJavaFreshTail.tailLoad(so.absolutePath, true)
     assertEquals(200, DepJavaFixture.registeredOverride())
     DepJavaFixture.loadRegUser()
     assertEquals(200, DepJavaFixture.registeredOverride())
@@ -700,6 +722,12 @@ class NativeLoaderTest {
   // QUIC libraries import both; macOS has neither (issue 1058).
   @Test fun recvmmsgAndSendmmsgTakeSeveralDatagrams() = assertEquals("ok", libc("messages"))
 
+  // OpenSSL's RAND_poll polls /dev/urandom before reading entropy; macOS's poll otherwise answers POLLNVAL on character devices.
+  @Test fun characterDevicesPollAsOnLinux() = assertEquals("ok", libc("charDevices"))
+
+  // AF_UNIX SCM_RIGHTS descriptor passing over sendmsg/recvmsg, MSG_CMSG_CLOEXEC, MSG_PEEK safety, and MSG_CTRUNC cleanup.
+  @Test fun unixRightsTransferDescriptors() = assertEquals("ok", libc("unixRights"))
+
   @Test fun extendedAttributesAreLinuxs() = assertEquals("ok", libc("attributes"))
 
   // FrameworkNativesTest has Java's. On Linux the kernel's own calls answer native code, and tell of the mark.
@@ -772,15 +800,18 @@ class NativeLoaderTest {
   // The same region in Java and in native code, whichever takes its protection away.
   @Test fun sharedMemoryGoesBetweenJavaAndNativeCode() {
     val (read, write) = OsConstants.PROT_READ to OsConstants.PROT_WRITE
+    val memfd = !java.io.File("/dev/ashmem").exists()
     SharedMemory.create("java", 5000).use { memory ->
       val before = memory.mapReadWrite()
       before.put(0, 7)
       val fd = LoaderFixture.sharedFromJava(memory)
       assertTrue("dupFromJava is $fd", fd >= 0 && fd != LoaderFixture.sharedFromJava(memory).also { FdFixture.close(it) })
       assertEquals(5000, LoaderFixture.sharedSize(fd))
+      if (memfd) assertEquals(0x06, LoaderFixture.sharedSeals(fd))
       assertEquals("the byte Java wrote", 7, LoaderFixture.sharedByte(fd, 8))
       assertEquals("the byte native code wrote", 8.toByte(), before[0])
       assertTrue(memory.setProtect(read))
+      if (memfd) assertEquals(0x16, LoaderFixture.sharedSeals(fd))
       assertEquals("a native map to write", -OsConstants.EPERM, LoaderFixture.sharedByte(fd, 9))
       before.put(0, 10)
       assertEquals(10, LoaderFixture.sharedByte(fd, 0))
@@ -791,6 +822,7 @@ class NativeLoaderTest {
     val memory = SharedMemory.create("native", 1)
     val fd = LoaderFixture.sharedFromJava(memory)
     assertEquals(0, LoaderFixture.sharedProtect(fd, read))
+    if (memfd) assertEquals(0x16, LoaderFixture.sharedSeals(fd))
     val refused = assertThrows(ErrnoException::class.java) { memory.mapReadWrite() }
     assertEquals(OsConstants.EPERM, refused.errno)
     assertFalse("protection given back", memory.setProtect(read or write))
@@ -810,14 +842,20 @@ class NativeLoaderTest {
   @Test fun aNativeRegionIsASharedMemory() {
     val fd = LoaderFixture.sharedCreate(5000)
     assertEquals(0, LoaderFixture.sharedByte(fd, 7))
+    val memfd = !java.io.File("/dev/ashmem").exists()
     SharedMemory.fromFileDescriptor(ParcelFileDescriptor.adoptFd(fd)).use { memory ->
       assertEquals(5000, memory.size)
+      val dup = SharedMemory::class.java.getMethod("getFdDup").invoke(memory) as ParcelFileDescriptor
+      dup.use {
+        if (memfd) assertEquals(0x06, android.system.Os.fcntlInt(it.fileDescriptor, 1034 /* F_GET_SEALS */, 0))
+      }
       val map = memory.mapReadWrite()
       assertEquals(7.toByte(), map[0])
       SharedMemory.unmap(map)
       assertTrue(memory.setProtect(OsConstants.PROT_READ))
       assertEquals(OsConstants.EPERM, assertThrows(ErrnoException::class.java) { memory.mapReadWrite() }.errno)
       val copy = LoaderFixture.sharedFromJava(memory)
+      if (memfd) assertEquals(0x16, LoaderFixture.sharedSeals(copy))
       assertEquals("a native map to write", -OsConstants.EPERM, LoaderFixture.sharedByte(copy, 9))
       FdFixture.close(copy)
     }
@@ -1120,5 +1158,40 @@ class NativeLoaderTest {
   @Test fun anExceptionsDestructorMayHaveOneOfItsOwn() {
     val seen = UnwindFixture.nested()
     assertTrue(seen, seen == "arm64" || seen == "1000 7 0")
+  }
+  // The rest of it, for a library that throws or walks the stack with it. Not on arm64 yet.
+  @Test fun theUnwinderOfAndroidsLibcWalksAndCleansUp() {
+    val seen = UnwindFixture.unwinder()
+    assertTrue(seen, seen == "arm64" || seen == "walked, cleaned 12, raised 5")
+    // And leaves those that are not its own alone: a thread that ends in C++ code, and a C++ exception through a C function.
+    val others = UnwindFixture.others()
+    assertTrue(others, others == "arm64" || others == "left 0, caught 42")
+  }
+
+  // Loaders walking BaseDexClassLoader's systemNativeLibraryDirectories / java.library.path find valid 64-bit ELF
+  // placeholders for Android's NDK system libraries, and loading them resolves through the bionic shim.
+  @Test fun systemLibrariesAreFoundOnClassLoaderPathAndLoadAsSystem() {
+    val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+    val loader = ctx.classLoader as dalvik.system.BaseDexClassLoader
+    val zPath = loader.findLibrary("z")
+    assertTrue("findLibrary(\"z\") was null", zPath != null)
+    assertTrue("findLibrary(\"c\") was null", loader.findLibrary("c") != null)
+    assertTrue("findLibrary(\"log\") was null", loader.findLibrary("log") != null)
+    assertEquals(null, loader.findLibrary("nosuchlibrary"))
+    val libPath = System.getProperty("java.library.path").orEmpty().split(File.pathSeparator)
+    assertFalse("java.library.path should not include '.'", libPath.contains("."))
+    assertTrue("placeholder dir should precede host library paths", zPath!!.startsWith(libPath.first() + File.separator))
+    System.loadLibrary("z")
+    System.load(zPath)
+    val missing = File(ctx.filesDir, "missing-syslib-check/libz.so")
+    assertThrows(UnsatisfiedLinkError::class.java) { System.load(missing.path) }
+    val truncated = File(ctx.filesDir, "libz.so")
+    try {
+      truncated.writeText("not-an-elf")
+      assertThrows(UnsatisfiedLinkError::class.java) { System.load(truncated.path) }
+    } finally {
+      truncated.delete()
+    }
+    assertEquals("ok", LoaderFixture.checkLibc("systemLibPath", zPath))
   }
 }

@@ -24,22 +24,32 @@ This page is about apksim, the open-source project at [github.com/aglose/apksim]
 | Area | How apksim handles it |
 |---|---|
 | **Android framework & UI** | Real AOSP Android 17 (API 37), Skia, HWUI, and SQLite. In running apps, hardware-accelerated windows on the main thread receive one-shot `registerFrameCommitCallback` callbacks after the renderer submits the frame, even if the image reader returns no new image. Instrumentation-only draws do not deliver them. On macOS, do not set `APKSIM_DEVICE_PATHS=0` because concurrent database queries can then freeze the app. |
+| **Native I/O** | On a Mac vector and positional file I/O update the Android errno value on failure. Other calls bound directly to host functions may leave a cached errno stale. |
 | **Thread stack traces** | Direct calls to `Thread.getStackTrace()` on the current thread include Android's native `VMStack` frame, so logging libraries can locate their callers at the expected stack depth. |
+| **Mac input** | When the input queue is nearly full, consecutive drag moves can be combined. Matching wheel ticks add up. Accepted mouse and two-finger presses reserve space for their lifts. Other input can still be dropped under overload. |
+| **Legacy time zones** | The legacy `android.text.format.Time` uses ICU time zone data for 32-bit epoch seconds. Historical offsets and daylight saving transitions may differ from a device with a different database, and ICU can recognize custom GMT offsets and aliases that a device's zone database may not. |
 | **Text selection** | You can select and edit text. The floating magnifying lens stays hidden. |
 | **Google Play Services** | Not present. Apps that require Play Services at launch must guard or mock those calls. A source checkout has two experimental stand-ins, off by default and not in releases: `--experimental-gms-location` answers `getLastLocation()`, `getCurrentLocation()` and location updates, and `--experimental-gms-wearable` answers connected nodes, messages, requests, data items, capabilities and channels, also between two running instances, and wakes the app's `WearableListenerService`. |
 | **Other apps & intents** | A launch runs one app, with no other apps installed; on a Mac, `apksim os` runs several together, with activities, bound services, broadcasts and content providers across them ([Several apps at once](multi-app.md)). `http(s)` and `mailto` open on the Mac; sharing uses macOS share sheet; a stand-in browser answers OAuth browser checks, and a stand-in WebView provider (`com.google.android.webview`, fixed provider) answers `WebView.getCurrentWebViewPackage()`, `getPackageInfo` and `webviewupdate` provider queries. Opening Android's general Settings (not for a result) shows a notice that points to the `locale` command and `--locale` for the language; Wi-Fi Settings, and general Settings asked for with a package, throw `ActivityNotFoundException` for the app to catch. |
+| **Activity results** | When a foreground activity finishes and returns directly to its caller in the same app, the caller gets the result saved at `finish()` before it resumes. Nested returns keep their own request codes. Later edits to the result Intent do not reach the caller. This ordering applies to a running app. A test using the instrumentation harness has its own activity stack. An opaque activity stops the one it covers immediately in apksim. On a phone a quick return during the window animation can leave the caller paused throughout. |
 | **Camera** | Simulated (`--camera fake`): 30 fps test pattern or static image via Camera2/CameraX, not the Mac's webcam. |
+| **Socket queues** | On a Mac, TIOCOUTQ reports bytes queued for sending using SO_NWRITE. The value may differ from a Linux TCP queue. |
 | **Sensors** | Simulated (`sensor` command): accelerometer follows rotation; light, proximity, steps, hinge angle, and shake can be scripted. |
 | **Health Connect & BLE** | Scripted via `--health` and `--ble` presets/files rather than real hardware. |
+| **Native library loading** | System and Runtime loads from JNI in an app library use the app loader. System.mapLibraryName returns Android .so names. A file still needs a supported ABI. |
 | **App bundles & splits** | A bundletool `.apks`, `.xapk`, `.apkm` or a folder of APKs runs as one app (every feature split installed). Isolated splits, components declared only in a feature split's own manifest, and on-demand delivery (Play Core's `SplitInstallManager`) are not simulated. |
+| **Enum annotations** | A renamed enum field in a runtime annotation can be resolved when the enum initializer constructs simple two-argument constants in straight-line code, including direct `Enum.<init>` calls, unreferenced constants whose fields R8 omitted, and large enums with register moves. Enums with extra constructor arguments, constant-specific bodies, or other initializer code are not resolved and still use the field name, so reflection can fail if that name changed. |
 | **Code loaded at run time** | `DexClassLoader`, `PathClassLoader`, `DelegateLastClassLoader` and `InMemoryDexClassLoader` load APKs, jars, `.dex` files and buffers. Their classes are kept translated between launches, their native libraries are loaded (for the device's 64-bit ABI), and files a library adds to the app's class path by reflection on `Context.getClassLoader()` (Play Core's SplitCompat, hot-fix frameworks) are found. A hot fix cannot replace a class the app has already used, and a library that looks for `pathList` in `SomeClass.class.getClassLoader()` instead does not find it. Native libraries are never unloaded. |
 | **Flutter, React Native and other toolkits** | Flutter release builds run on an Apple Silicon Mac and in the Linux image as an early version: they draw with the engine in the APK (plugins' textures and embedded Android views too) and take touches and typed text. `nodes`, `tap-text` and `ui` see their screens, at a price: the first of them turns accessibility on in the app, which then builds its semantics tree with every frame, until it ends. On a Mac they need an OpenGL ES library, ANGLE, which apksim does not include: [`apksim gles install`](installation.md#flutter-apps-on-a-mac) gets it, or apksim uses the Android SDK emulator's. Without one the app stops with a line that says so. The Linux image has one, Mesa, which draws on the CPU: the first frames of a new screen can take several tenths of a second, and curves have jagged edges. Debug builds run too, with `flutter run`, `flutter attach`, hot reload and hot restart ([The adb device](adb-device.md)) on a Mac (in the Linux image only their start was checked); checked with Flutter 3.50.4, and the engines of 13 versions from 3.13 on have what apksim changes for them. All three React Native apps in the test corpus reach a first frame. For apps that wait on `setTimeout` or `requestAnimationFrame`, apksim aligns timer deadlines with Android frame time when it can identify `JavaTimerManager.createTimer`, including copies relocated under a different package prefix. Renaming or inlining that method can prevent the fix from applying. Worker timer starts include elapsed time within a frame and during an idle sleep, up to the time the main loop can replay. A Swift app made with Skip (HowdySkip 1.8.13) runs on an Apple Silicon Mac: its screens draw, and what it saves is there after a restart. Go libraries (WireGuard, gomobile) run on arm64: their own Linux system calls are answered on a Mac, though they cannot start child processes there. |
 | **WebView** | On an Apple Silicon Mac, web addresses and pages the app passes as text are shown, run their JavaScript, and take touches, scrolling and typing. Cookies are shared with `CookieManager`. They can go back and forward, and load from the app's assets and files. On Linux, pages stay blank. See [WebView pages](#webview-pages). |
+| **Indirect relocations** | Local ELF IRELATIVE resolvers run before constructors. On a Mac, rebuild for 16 KB pages if the result slot shares a page with code. |
 | **SMS** | `SmsManager` sends nothing and calls no sent or delivered intent back. |
 | **Microphone** | Simulated for `AudioRecord` (`--mic FILE.wav`), never the Mac's own. `MediaRecorder` writes silent AAC audio. |
 | **Processes (`android:process`)** | One process per app: activities, services and receivers declared in another process run in the app's one process; a content provider declared in another process is not created. See [One process per app](#one-process-per-app). |
+| **File watches** | `FileObserver` skips missing watch directories. A watch on another directory in the same list can still deliver events. On a Mac, file events can take several seconds to arrive. |
 | **Drawing into a Surface yourself** | `lockCanvas`, `lockHardwareCanvas` and `HardwareRenderer` work on the Surface of a SurfaceView, a TextureView, an `ImageReader` and a `SurfaceTexture`. On a Mac, the bytes of an `ImageReader` image that `lockHardwareCanvas`, `HardwareRenderer`, native code's OpenGL or a video decoder drew have blue first: `Bitmap.copyPixelsFromBuffer` reads them correctly, code that reads the bytes itself sees red and blue swapped. Frames that Java or Kotlin code draws with `EGL14` into an `ImageReader`'s or a `SurfaceTexture`'s Surface do not arrive. A producer does not wait for a free buffer, a frame is dropped instead; only one that draws into a video encoder's Surface waits, and native code's OpenGL that is ahead of a view's display. |
 | **`GLSurfaceView` and `VideoView`** | A `GLSurfaceView` calls its renderer at the display's rate, and shows what it draws with `--gles on`; without it the view stays blank, as nothing is drawn. The same goes for an app's own EGL code on a `TextureView` or `SurfaceView`, as long as Java or Kotlin makes the context and calls `eglSwapBuffers`: native code can draw in between. (On an Apple Silicon Mac a library's own EGL shows its frames too, also without `--gles on`: see native code below.) In test runs (`--instrument`) only a `TextureView` shows its frames: a `SurfaceView` or `GLSurfaceView` gets no surface there. A `VideoView` prepares, reports its position and completes on time, without picture or sound. Media3 (ExoPlayer) shows video. |
+| **Large ARM64 libraries** | Libraries using raw system calls can span more than 128 MiB when every patched site can reach a thunk before or after the image. Both banks identify the calling module for signal registration. |
 | **Background work** | Supported: started/bound services, JobScheduler, WorkManager, alarms, and simulated FCM pushes (`push`). |
 
 ## Google Pay and eSIM
@@ -64,6 +74,20 @@ An app runs in one process in apksim, whatever its manifest declares. Activities
 The supported answer today is one process per app. An app whose processes keep separate state (a library initialised once per process, a singleton with a different implementation in each) needs a guard for the case where both start in one process. Separate apps do get separate processes ([Several Apps at Once](multi-app.md)), but the components of one app do not. A second process for `android:process` is open work ([#877](https://github.com/aglose/apksim/issues/877)).
 
 `android:isolatedProcess` services run in that process too, and `Process.isIsolated()` is false. `android:sharedUserId` is ignored: no other app shares this one's user id or files.
+
+`ActivityManager.getProcessMemoryInfo` estimates the current process's managed memory from the JVM heap.
+Other fields and other processes report zero. Use a device for PSS measurements.
+
+## Native timestamps on a Mac
+
+If a native view scrolls only after you release a drag, try a cold launch with
+`./apksim --jvm -Dapksim.nativeUptime=true app.apk`. This experimental option keeps Android
+uptime close to the Mac monotonic clock through startup and long main-thread stalls.
+Timers that became due during a stall can run when the main thread resumes, and a timer posted
+after blocking work in the same callback can fire early once the loop catches up. Because
+Darwin's `CLOCK_MONOTONIC` counts host sleep (unlike Android's `uptimeMillis`, which excludes
+deep sleep), closing the lid makes pending timers fire on wake. The wall clock is unchanged.
+The option has no effect on Linux or in instrumentation runs.
 
 ## Recording and media sources
 
@@ -112,6 +136,11 @@ On an Apple Silicon Mac with macOS 14 or later, a `WebView` shows web addresses 
 - Pages from the app load with their parts: `file:///android_asset/`, `file:///android_res/`, the app's files if `setAllowFileAccess` is on, and `content:` addresses.
 - `shouldInterceptRequest` is asked about a page, its parts, `fetch`, frames and workers, so pages an app answers itself (`WebViewAssetLoader`) load, without the `INTERNET` permission too.
 - Copy and paste in a page use the simulated device's clipboard.
+- The page's elements are in `nodes`, `tap-text`, `ui tree`, `uiautomator dump` and UiAutomator, with their HTML ids as resource ids.
+  Password fields show bullets even when the page gives them another ARIA role. The app's sign-in (`autofill`) ignores the page
+  and can fill native fields the app adds inside the `WebView`.
+  The accessibility tree carries up to 65,536 UTF-16 code units per string and 1,048,576 across the page. Longer text is cut short.
+  An HTML id or link address that does not fit is left out.
 
 What does not work yet:
 
@@ -126,10 +155,12 @@ What does not work yet:
 - **Certificates and passwords.** `onReceivedSslError` and `onReceivedHttpAuthRequest` are not called: a bad certificate is an `onReceivedError`.
 - **Pickers.** Date, time and colour fields take typed text instead of opening a picker, and a file field opens nothing.
 - **Pinch to zoom, and selecting text** with a long press. A double tap is two clicks.
-- **The page in `nodes`.** Text in a page cannot be found with `tap-text` or by UiAutomator: tap by coordinates.
+- **Frames from other sites** are empty in `nodes` and for UiAutomator: tap in them by coordinates.
 - **Very long pages.** A `WebView` as high as its page, in a `ScrollView` for example, is drawn for its first 16,384 pixels at most.
 - **Drawing a page that is in no window** (to make an image of it) works a moment after `onPageFinished`, not within it.
 - **`alert`, `confirm` and `prompt`** are dismissed at once.
+
+Pages require a WebKit version on which apksim can turn off DNS prefetching or verify that the proxy prevents it. This includes macOS 15.7.7.
 
 Pages are drawn by the Mac's WebKit, not by Chromium, so they can look slightly different from a device. On Linux and in `apksim beam` no page loads: the view stays blank and `WebViewClient` is never called. Test those cases on an emulator or a device ([#916](https://github.com/aglose/apksim/issues/916)).
 
@@ -162,9 +193,15 @@ Libraries must match the host CPU (`arm64-v8a` on Apple Silicon & arm64 Linux; `
 
 `ClassLoader.loadClass` takes JNI names, such as `java/lang/String` and `[B`, from Java and from native code, on the app's loader and on loaders the app wrote. Calls by reflection (`Method.invoke`) and through JNI's `CallNonvirtualObjectMethod` take them too, as does JNI's `FindClass`. A call through a method handle (`MethodHandles.Lookup`) still refuses them.
 
+**Resource limits**
+
+On Mac, native `getrlimit`, `setrlimit` and `prlimit` calls report EFAULT for inaccessible limit buffers. An invalid soft limit above the hard limit returns EINVAL before writing the old pair. Limits without a Mac equivalent still read as unlimited.
+
 **Partial bionic &amp; native stubs**
 
 `libjnigraphics` (`AndroidBitmap_*`) works (no hardware bitmaps), and so do libandroid's asset calls (`AAssetManager_*`, `AAsset_*`), which read the APK's assets. Test runs and `--gles on` use real offscreen GLES when available. Native code can then call OpenGL ES 2 and 3 in a context made current through Java EGL. Without it, native GL calls in such a context do nothing: they report no extensions, and a labelled ES version. On an Apple Silicon Mac with ANGLE (the Android SDK's emulator has it) and in the Linux image (Mesa), a library can also make its own context with native EGL and draw into a view (`ANativeWindow_*`, `eglCreateWindowSurface`), without `--gles on`; `--gles off` turns this off. Rive draws this way, with multisampling: apksim works around two bugs of the emulator's ANGLE that left its views blank. With that ANGLE an app still loses what it had drawn in a multisampled window (one it asked EGL for) when it binds another framebuffer, for example to copy from the window, and then draws on into it. The same happens to a multisampled framebuffer that stays bound while its thread switches to another EGL context, or whose renderbuffers are detached while it is bound. OpenSL ES remains unsupported. On macOS, `APKSIM_AAUDIO=1` enables muted AAudio PCM callback output on the default device. It also reports SDK 37 to native property queries. AAudio recording and blocking writes remain unsupported. Java `AudioTrack` plays audio. A native function apksim does not implement logs its name when called and fails as that function does (`NULL`, 0, an error number or -1). `dlopen` returns `NULL` for system libraries apksim has nothing of (Vulkan, AAudio by default, OpenSL ES, NNAPI, `libmediandk`, `libcamera2ndk`), so an app that probes for one takes its other path. The same holds for functions macOS or Linux has under an Android name but with another behaviour: they fail instead of crashing the app. The line apksim prints as a library loads names them, and `--jvm -Dapksim.nativeFallthrough=true` binds them to the Mac's or Linux's own again (for one release: say what broke in an issue). Signal handlers a native library installs never run. On Apple Silicon macOS, hardware W^X enforcement prevents mapping or protecting a page as both writable and executable (`PROT_WRITE|PROT_EXEC`) at the same time; anonymous RWX `mmap` requests return `EACCES` (matching Linux/SELinux so libraries such as `libffi` can take their dual-mapped fallback), and apksim prints a one-time diagnostic when `mmap` or `mprotect` is refused for that reason.
+
+On Mac, native directory and link operations such as `mkdir`, `rename` and `readlink` update Android's cached errno on failure. Calls forwarded directly to the host can still leave it stale.
 
 **NativeActivity**
 

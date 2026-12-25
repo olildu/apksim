@@ -75,7 +75,7 @@ The `minified` build type (`:app:assembleMinified`, `app/minified-rules.pro`) is
 debug signing key: the only build here whose Compose classes are renamed (`scripts/ui-inspect-check.py --minified`).
 
 ## The WebView tests
-`WebViewPageTest`, `WebViewFilesTest`, `WebViewInputTest`, `WebViewInterceptTest`, `WebViewLocalhostTest`, `WebViewNavigationTest` and `WebViewNetworkTest` in `src/androidTest` skip themselves without the `-e` arguments
+`WebViewPageTest`, `WebViewFilesTest`, `WebViewInputTest`, `WebViewInterceptTest`, `WebViewLocalhostTest`, `WebViewNavigationTest`, `WebViewTreeTest` and `WebViewNetworkTest` in `src/androidTest` skip themselves without the `-e` arguments
 `scripts/webview-check.py` gives them: they need a Mac's WebKit, and the last the servers of `scripts/webview-fixture.py`. `noNetworkForAnyAddress` and `noNetworkWhereTheAppMayAnswer` need an app
 without the INTERNET permission; the check makes one of the test app by changing that name in its binary manifest.
 
@@ -97,6 +97,16 @@ so a failure on a newer runtime is either the platform's change (look it up in t
   bars, and fail with `--status-bar on --nav-bar gesture`.
 
 ## Test APKs
+- `testapks/result-fixture` runs the host activity stack through an opaque return, cancellation, a dialog, a
+  finish in onCreate, a nested return where the caller finishes in its callback, and a child that finishes while
+  an `AlertDialog` still holds window focus. It changes the result and its extras after finish. Run `scripts/check-activity-results.py`
+  with Android SDK 36 to check the data and the order of delivery, resume and child destruction.
+  The child waits 1 s (except for the finish in onCreate) and launches are spaced 750 ms after resume.
+  The original four cases logged the same 14 events here and on an Android 13 phone. The additional
+  focus checks and nested return have run on the Mac only.
+  With 150 ms and 100 ms respectively, the phone still had the caller paused for both opaque returns
+  and destroyed several children together. The fixture checks settled transitions, not animation timing.
+
 - `testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk`: the main regression app.
 - `apksim://nativegl` (`NativeSurfaceActivity`): views native code alone draws, a SurfaceView with a render thread's EGL frames and a TextureView with a software
   buffer (`eglfixture.c`; native.md "Native EGL"). `?draw=canvas` and `?draw=hardware`: the same pictures from `lockCanvas` and `lockHardwareCanvas` on the holder and the TextureView. `?draw=both`: native code and a Canvas draw each view in one turn, and the last one's picture stays. Run by `scripts/native-gl-check.py`; the label says why where there is no native EGL.
@@ -157,6 +167,9 @@ so a failure on a newer runtime is either the platform's change (look it up in t
   committed. `scripts/known-gaps-check.py` (robolectric-overrides.md "Known gaps").
 - `testapks/focus-fixture`: a grid of three rows of three focusable Views that log which one is focused or clicked; only
   `cell12` handles a key itself, the up arrow. Built by its `build.sh`, the APK committed. `scripts/focus-check.py` (control-commands.md, `touchmode`).
+- `testapks/picture-fixture`: a TextureView with a new picture only when asked, on a scrolling page under two views that blur
+  it; `picturefixture://go?do=STEP&n=N` takes a step N times. Built by its `build.sh`, the APK committed.
+  `scripts/picture-check.py` (rendering.md, the same section as the next one).
 - `testapks/shadow-fixture`: twelve cards that never change and a dot that moves for ever above them;
   `shadowfixture://show?shadow=S&layer=true` picks the shadow (`none`, `elevation`, `roundrect`, `path`) and puts the cards in a
   hardware layer. Built by its `build.sh`, the APK committed. `scripts/shadow-check.py` (rendering.md "What HWUI's CPU pipeline drew again").
@@ -242,5 +255,6 @@ See the fixture README for commands.
 `MeasureActivity` shows what Health Services' client is told (health-services.md).
 `ExerciseActivity` runs an exercise with that client, and `PassiveActivity` follows the day.
 `LifeActivity` shows the callbacks it got as letters, and `OtherActivity` has a task affinity of its own (wear-home.md).
+`WeatherActivity` shows a watch's weather (wear-weather.md).
 `CounterTile`, `ClockTile`, `BrokenTile` and `DeepTile` are its tiles (wear-tiles.md).
 `EagerTile` is one more, which asks for an update of itself in every request.

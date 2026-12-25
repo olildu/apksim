@@ -184,7 +184,7 @@ modes_uiautomator() {
     --xml tests/junit-start.xml -e startActivities true \
     -e class dev.apksim.composeapp.StartActivityTest,dev.apksim.composeapp.StackWindowsTest,dev.apksim.composeapp.LeftOpenActivityTest,dev.apksim.composeapp.ActivityMonitorWaitTest \
     -- --start-activities
-  python3 scripts/ci-no-skips.py tests/junit-start.xml 24
+  python3 scripts/ci-no-skips.py tests/junit-start.xml 25
   up=dev.apksim.composeapp.upgrade
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-upgrade-start.xml -e startActivities true \
@@ -202,12 +202,12 @@ modes_device() {
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-camera-fake.xml -e class dev.apksim.composeapp.CameraTest,dev.apksim.composeapp.CameraLeftOpenTest \
     -e camera fake -- --camera fake
-  python3 scripts/ci-no-skips.py tests/junit-camera-fake.xml 16
+  python3 scripts/ci-no-skips.py tests/junit-camera-fake.xml 17
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-camera-off.xml -e camera off \
-    -e class dev.apksim.composeapp.CameraTest#theCameraFeaturesFollowTheOption,dev.apksim.composeapp.CameraTest#cameraManagerListsABackAndAFrontCameraOrNone \
+    -e class dev.apksim.composeapp.CameraTest#theCameraFeaturesFollowTheOption,dev.apksim.composeapp.CameraTest#aCameraAppIsThereOnlyWithACamera,dev.apksim.composeapp.CameraTest#cameraManagerListsABackAndAFrontCameraOrNone \
     -- --camera off
-  python3 scripts/ci-no-skips.py tests/junit-camera-off.xml 2
+  python3 scripts/ci-no-skips.py tests/junit-camera-off.xml 3
   # Inline mocks with a space in the state folder's path, as in a Mac's "Application Support" (JvmAgent's jar is there)
   mkdir -p "tests/state folder"
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \

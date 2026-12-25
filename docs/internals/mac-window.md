@@ -4,6 +4,11 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Simulator features (Mac window)
+With one usable slot left in the Mac input queue, a move can replace the preceding move of the same kind.
+That leaves room for the lift after a long drag. With three slots left (two-finger centre, press and lift), wheel deltas at the same point in
+the same direction add up. Each active input kind reserves a lift slot even after its press has been polled. `scripts/mac-input-queue-check.sh`
+checks a wrap, a drag of 5,000 moves, two-finger input, and wheel direction and position without a window.
+
 `--window canvas` (default) stays an accessory app with its window ordered out. The first instance hosts one
 NSStatusItem (stack icon and count) and a transient NSPopover in `native/canvas.m`. Each CanvasRow is one
 button, with a CanvasClose beside it (a button inside a button is hidden from VoiceOver). Show brings that instance forward with its native menus and parks the others. Hide parks just that one,
@@ -141,7 +146,7 @@ before, providers being made only when first queried); a provider that fails is 
 (`-Dapksim.providerFailures=fail` crashes the launch as a device would: FATAL EXCEPTION, exit 10, see `Crashes`; log
 stays the default here, as a provider apksim cannot start may be apksim's gap, and such apps ran before). The standby's warm-up loads Conscrypt's
 native library, which OkHttp's startup initializer asks for (~125 ms of a warm launch otherwise). `apksim://install`
-(`InstallStateActivity`) shows what onCreate saw (and "installed: set": the app's PackageInfo firstInstallTime and lastUpdateTime are the launch time on the app's clock, `--clock` included, stamped by `InstallState` on every launch, not kept with a data slot; issue 505) and binds to a service nothing provides (`ci-smoke.sh` checks it). `ShadowSimPackageManager` also populates the app's own `PackageInfo.signatures` (`GET_SIGNATURES`), `signingInfo` (`GET_SIGNING_CERTIFICATES`), and `hasSigningCertificate` lazily from the APK's signing block or v1 META-INF certificates (`ApkSigners.certificatesOf`, without content hashing; v3 key-rotation lineage and `getInstalledPackages`/`getPackageArchiveInfo` are not covered; issue 800; `PackageSignaturesTest`). Window modes (`applyWindowMode` in `simwindow.m`): only `front` takes focus; `nofocus` shows the
+(`InstallStateActivity`) shows what onCreate saw (and "installed: set": `PackageInfo.firstInstallTime` persists with the data slot in `<slot>.device/install-time`, while `lastUpdateTime` advances when the APK changes or `adb install` replaces it and stays at that updated time across relaunches; `--clock` overrides both to the app's clock; issue 505) and binds to a service nothing provides (`ci-smoke.sh` checks it). `ShadowSimPackageManager` also populates the app's own `PackageInfo.signatures` (`GET_SIGNATURES`), `signingInfo` (`GET_SIGNING_CERTIFICATES`), and `hasSigningCertificate` lazily from the APK's signing block or v1 META-INF certificates (`ApkSigners.certificatesOf`, without content hashing; v3 key-rotation lineage and `getInstalledPackages`/`getPackageArchiveInfo` are not covered; issue 800; `PackageSignaturesTest`). Window modes (`applyWindowMode` in `simwindow.m`): only `front` takes focus; `nofocus` shows the
 window on top, `background` behind every other window (orderBack), `minimized` in the Dock, `hidden` not at all; a
 Dock icon click shows it focused. The window server activates a newly launched regular app just after it finishes
 launching, asked or not, so the other standalone modes start as an accessory app and turn regular (Dock icon) in

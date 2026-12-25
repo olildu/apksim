@@ -406,24 +406,24 @@ AndroidBitmap_lockPixels	jnigraphics	shim	shim
 AndroidBitmap_unlockPixels	jnigraphics	shim	shim
 _Exit	c	host-same	host-same
 _Fork	c	missing	host-same
-_Unwind_Backtrace	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_DeleteException	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_FindEnclosingFunction	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_Backtrace	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_DeleteException	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_FindEnclosingFunction	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
 _Unwind_Find_FDE	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_ForcedUnwind	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetCFA	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetDataRelBase	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetGR	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetIP	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetIPInfo	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetLanguageSpecificData	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetRegionStart	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_GetTextRelBase	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_RaiseException	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_ForcedUnwind	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetCFA	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetDataRelBase	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetGR	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetIP	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetIPInfo	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetLanguageSpecificData	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetRegionStart	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_GetTextRelBase	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_RaiseException	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
 _Unwind_Resume	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_Resume_or_Rethrow	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_SetGR	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
-_Unwind_SetIP	c	host-differs	missing	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_Resume_or_Rethrow	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_SetGR	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
+_Unwind_SetIP	c	host-differs	missing/shim	mac: declared nowhere	macOS's unwinder finds no frame of a library apksim loaded
 _ZSt7nothrow	stdc++	host-same	host-same
 _ZdaPv	stdc++	host-same	host-same
 _ZdaPvRKSt9nothrow_t	stdc++	host-same	host-same
@@ -1054,7 +1054,7 @@ fchmodat	c	shim	host-same
 fchown	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 fchownat	c	shim	host-same
 fclose	c	shim	shim
-fcntl	c	shim	host-same
+fcntl	c	shim	shim
 fdatasync	c	host-same	host-same	mac: not in the host's headers	Mac: not declared: as fsync
 fdim	m	host-same	host-same
 fdimf	m	host-same	host-same
@@ -2113,7 +2113,7 @@ lgammaf_r	m	host-same	host-same
 lgammal	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128) against long double (long double) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
 lgammal_r	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128, int*) against long double (long double, int*) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
 lgetxattr	c	shim	host-same
-link	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
+link	c	shim	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 linkat	c	shim	host-same
 listen	c	host-same	host-same
 listxattr	c	shim	host-same	mac: long (char const*, char*, unsigned long) against long (char const*, char*, unsigned long, int)	Mac: macOS has more arguments (a position, options)
@@ -2194,7 +2194,7 @@ memrchr	c	shim	host-same	arm64: declared nowhere; x86_64: declared nowhere	the h
 memset	c	host-same	host-same
 memset_explicit	c	missing	missing
 mincore	c	shim	host-same
-mkdir	c	host-same	host-same	mac: int (char const*, unsigned int) against int (char const*, unsigned short), AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: mode_t is 16 bits here; the permission bits are the same
+mkdir	c	shim	host-same	mac: int (char const*, unsigned int) against int (char const*, unsigned short), AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: mode_t is 16 bits here; the permission bits are the same
 mkdirat	c	shim	host-same
 mkdtemp	c	host-same	host-same
 mkfifo	c	host-same	host-same	mac: int (char const*, unsigned int) against int (char const*, unsigned short), AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: mode_t is 16 bits here; the permission bits are the same
@@ -2349,9 +2349,9 @@ powl	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE qu
 ppoll	c	shim	host-same	arm64: int (pollfd*, unsigned int, timespec const*, sigset_t const*) against int (pollfd*, unsigned long, timespec const*, __sigset_t const*); x86_64: int (pollfd*, unsigned int, timespec const*, unsigned long const*) against int (pollfd*, unsigned long, timespec const*, __sigset_t const*)	glibc hands the kernel 8 bytes of its sigset_t, the size of bionic's
 ppoll64	c	shim	shim
 prctl	c	shim	host-same
-pread	c	host-same	host-same
+pread	c	shim	host-same
 pread64	c	shim	host-same
-preadv	c	host-same	host-same
+preadv	c	shim	host-same
 preadv2	c	missing	host-same
 preadv64	c	shim	host-same
 preadv64v2	c	missing	host-same
@@ -2481,9 +2481,9 @@ puts	c	host-same	host-same
 pututline	c	missing	host-same/host-differs	x86_64: utmp is 400 bytes against 384	x86_64 Linux: utmp is 400 bytes there, 384 in glibc
 putwc	c	shim	shim
 putwchar	c	host-same	host-same
-pwrite	c	host-same	host-same
+pwrite	c	shim	host-same
 pwrite64	c	shim	host-same
-pwritev	c	host-same	host-same
+pwritev	c	shim	host-same
 pwritev2	c	missing	host-same
 pwritev64	c	shim	host-same
 pwritev64v2	c	missing	host-same
@@ -2500,9 +2500,9 @@ readdir	c	shim	host-same
 readdir64	c	missing	host-same
 readdir64_r	c	missing	host-same
 readdir_r	c	host-differs	host-same	mac: dirent is 280 bytes against 1048	Mac: dirent is another struct (readdir is a shim)
-readlink	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
+readlink	c	shim	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 readlinkat	c	shim	host-same
-readv	c	host-same	host-same
+readv	c	shim	host-same
 realloc	c	host-same	host-same
 reallocarray	c	shim	host-same
 realpath	c	host-same	host-same
@@ -2524,7 +2524,7 @@ remque	c	host-same	host-same
 remquo	m	host-same	host-same
 remquof	m	host-same	host-same
 remquol	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128, __float128, int*) against long double (long double, long double, int*) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
-rename	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
+rename	c	shim	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 renameat	c	shim	host-same
 renameat2	c	missing	host-same
 res_init	c	host-same	missing
@@ -2536,7 +2536,7 @@ rewinddir	c	host-same	host-same
 rint	m	host-same	host-same
 rintf	m	host-same	host-same
 rintl	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128) against long double (long double) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
-rmdir	c	host-same	host-same
+rmdir	c	shim	host-same
 round	m	host-same	host-same
 roundf	m	host-same	host-same
 roundl	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128) against long double (long double) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
@@ -2775,7 +2775,7 @@ swapoff	c	missing	host-same
 swapon	c	host-differs	host-same	mac: int (char const*, int) against int (char const*)	Mac: another call under the same name
 swprintf	c	shim	host-same
 swscanf	c	shim	shim
-symlink	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
+symlink	c	shim	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 symlinkat	c	shim	host-same
 sync	c	host-same	host-same
 sync_file_range	c	missing	host-same
@@ -2814,7 +2814,7 @@ tgamma	m	host-same	host-same
 tgammaf	m	host-same	host-same
 tgammal	m	host-differs	host-same/host-differs	mac: long double is 16 bytes, IEEE quad, against 8; x86_64: __float128 (__float128) against long double (long double) noexcept	Mac: Android's long double is IEEE quad; macOS's is a double; x86_64 Linux: Android's long double is IEEE quad; glibc's is the x87's
 tgkill	c	shim	shim
-thrd_create	c	missing	host-same	arm64: declared nowhere; x86_64: declared nowhere	undeclared on one side; the same arguments, structs and numbers
+thrd_create	c	missing	shim	arm64: declared nowhere; x86_64: declared nowhere	undeclared on one side; the same arguments, structs and numbers
 thrd_current	c	missing	host-same	arm64: declared nowhere; x86_64: declared nowhere	undeclared on one side; the same arguments, structs and numbers
 thrd_detach	c	missing	host-same	arm64: declared nowhere; x86_64: declared nowhere	undeclared on one side; the same arguments, structs and numbers
 thrd_equal	c	missing	host-same	arm64: declared nowhere; x86_64: declared nowhere	undeclared on one side; the same arguments, structs and numbers
@@ -2876,7 +2876,7 @@ uncompress	z	host-same	host-same
 uncompress2	z	host-same	host-same
 ungetc	c	shim	shim
 ungetwc	c	shim	shim
-unlink	c	host-same	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
+unlink	c	shim	host-same	mac: AT_EACCESS 512/16, AT_FDCWD -100/-2, AT_REMOVEDIR 512/128, AT_SYMLINK_FOLLOW 1024/64 and 3 more	Mac: takes none of the AT_* constants
 unlinkat	c	shim	host-same
 unlockpt	c	host-same	host-same
 unsetenv	c	host-same	host-same
@@ -2982,7 +2982,7 @@ wmempcpy	c	missing	host-same
 wmemset	c	host-same	host-same
 wprintf	c	shim	host-same
 write	c	shim	host-same
-writev	c	host-same	host-same
+writev	c	shim	host-same
 wscanf	c	shim	shim
 y0	m	host-same	host-same
 y0f	m	missing	host-same
