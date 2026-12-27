@@ -122,6 +122,18 @@ the beam sandbox and streams it into the same canvas; the server hands the page 
 which the agent downloads the APK itself (`GET /api/beam/apk`, no token), the tab relaying it when that fails. A move
 to the Mac "With its data" sends `handoff` on the server's socket: the app quits, its slot is packed, and the agent
 downloads it with a ticket (`GET /api/beam/data`) into the slot the app starts in there.
+If the move fails, `Serve.restoreSeed` handles `/ws?restore=TICKET` after registration and before `Session.prepareKept`.
+A claim per pack leaves other starts free while `Catalog.file` resolves the APK (a configured URL has no path)
+and the pack unpacks. A failed restore leaves the pack for retry within the original ticket lifetime. The session
+takes the seed under its stop lock when the pack is removed. A later launch failure still ends that session as usual.
+In `serve.html`, only a fallback socket's `e` with reason `busy` before `i` offers a manual retry. `offerRestore` keeps
+the request in memory for that app and start generation. For ticket expiry the socket measures the server's offset
+from `Date.now()` on its fastest valid sync. It keeps the latest ping's wall time and ignores a round trip over a
+second or one where the clocks disagree by 50 ms or more. Before a usable reply it assumes local time. At fallback
+the page also records the remaining lifetime on the monotonic clock. A refusal or click must beat both original
+deadlines since the monotonic clock can pause during sleep, the wall clock can go back and timers can run late.
+Clock skew and network delay can still affect the estimate. The server checks the ticket itself. A disconnect
+alone cannot tell if the server took the data.
 `--offer-install` (with `--allow-beam`, off by default; `Serve.offerInstall`, `/api/beam`'s `offerInstall`): the page's
 "Run it on your Mac" card (`getMac`, `getMacArm` from the first `draw` of a server session, `getMacFound` through the
 menu's `onchange` and `moveSession`) shows a Mac visitor with no agent the README's install commands and waits for the
@@ -142,7 +154,11 @@ app's network calls and logs) a tab may send `rec on|off [CHANNEL...]`, `rec che
 never a file name: the server writes `STATE/serve/logs/rec-ID/RID.apkrec`, kept a week with the logs, and `GET
 /api/sessions/ID/recordings/RID` streams it. `apksim beam` has the same routes under `/beam/sessions/ID/...` with the
 page's `Origin` and a per-session `key`, recording always allowed; those were not run when this landed.
-`scripts/tabfiles-check.py URL --token FILE` checks the serve routes.
+`scripts/tabfiles-check.py URL --token FILE` checks the serve routes. On a beam app restart (`Session.restartLocked`),
+`keepBeamRecordings()` copies saved recordings out of the outgoing `beam/out/<pid>/rec` into `keptRecDir()` before
+`beamCaches()` moves and discards the old PID tree (refusing symlinked parent/rec directories and files, and waiting on
+any concurrent `copyOut` for the same recording via `Session.copying` so an in-flight GET finishes before the source is
+removed; clean restarts do not call `claimCrashBundle()`); `scripts/check-beam-restart-recordings.sh` checks it.
 
 The report's link opens `GET /trace?app=APP&session=ID&rec=RID`. On **Go live from here** the viewer
 passes the ids, network choice and checkpoint offset to the server page once in this tab's sessionStorage.
@@ -167,7 +183,7 @@ keeps both in `beam/logs/ID.access` for after the session), and before `x TEXT` 
 "text","exception"}` (`Crash.endJson`, the reason passed to `Session.stop(reason, why)`); `beam-check.py` and `serve-check.py --crash-app` check them.
 Shell commands (issue 397, docs/serve.md "Shell commands"): a tab's `shell ID LINE` runs an adb shell line in its
 session without an adb device (`Session.shellCommand` → the instance's `tabshell`, on a control connection of its own, at
-most four at once), answered `a {"id","status","out"}`: `am start`, `am broadcast`, `settings get|put` and `cat` of one file in the app's own files/cache folders (issue 408) for the app's own
+most four at once), answered `a {"id","status","out"}`, and `"truncated": true` when the output was cut: `am start`, `am broadcast`, `settings get|put` and `cat` of one file in the app's own files/cache folders (issue 408) for the app's own
 package, anything else status 126; `--no-shell` turns it off; the `i` message says `"shell": "off|limited|full"`. On
 `apksim beam` with the owner's `apksim beam config allow-adb on` (read again at every start and command), a start with
 `"adb": true` gets the whole adb shell and an adb device on loopback (`--adb auto`, through the agent's `--beam-adb` launch marker, never saved
@@ -205,6 +221,13 @@ it with SlotPack into `STATE/serve/kept/<HMAC of KEY under the token>/<package>/
 that key on the same package starts on it (`reopened`, or `copied` for another build with the same signer, `refused`
 for another signer), told to the tab as `d {"kept":...}`. One session per key (`busy`, or `keepBusy=refuse`: 409);
 `GET`/`DELETE /api/kept/KEY`. `scripts/kept-check.py URL --state DIR` checks it.
+Only absent `meta.properties` means no commit. `KeptStore` reads it once per package per sweep, validating the
+pack, build identity and both timestamps before removing stray files or expiring data. A failed read skips that
+package in the listing and sweep and blocks replacement. Even with a restored seed, `Session.prepareKept`
+checks the destination record before launch so it can report `failed` and disable saving without losing the seed.
+`SlotPack` propagates directory open failures except for a missing optional
+`.device` or a confirmed link below the slot or at the device path. `scripts/check-kept-store.sh` exercises
+failures, orphan cleanup and retention in temporary folders without a server.
 `scripts/serve-check.py URL [--token FILE]` drives it as a tab would and prints first-frame time, latency, fps and
 memory; `ci-smoke.sh` runs it against the image. Measured 2026-11-05 (test app): Mac first frame 0.26-0.45 s warm,
 tap to frame ~25 ms, Shader tab streamed at 120 fps (4 ms encode, ~100 KB a frame), 370-620 MB resident per session;
@@ -635,9 +658,24 @@ is reported to the caller and never reclaimed automatically (`mcp-check.py`, `ap
 A fatal app exception closes the socket, so `events` with an explicit
 instance id reports exit 10 from the child process after it ends.
 `apksim mcp --apps DIR [--out DIR]` (`scripts/mcp.py`, stdlib Python, protocol 2026-07-28 and the handshake revisions): tools to launch and drive instances over `--control`; each action answers with the node changes since the last answer. Allow-listed launch options, output folder only, `--no-autofill`. With both the server's `--window` and the tool's `window: true`, the launch follows the normal Mac window default (canvas, overridable with `APKSIM_WINDOW`). Otherwise it is headless. docs/mcp.md; `scripts/mcp-check.py` checks it.
+`Tree.update` and `Server.resolve` (#1419 A2) keep the ids of both the label and its folded tap box.
+Between answers, `resolve` requires the exact label and kind. It checks repeated matches against their
+previous centres and refuses new clickable or editable nodes at the tap point. The flat dump has no
+z-order, so this can refuse a tap even if the new control is underneath. `mcp-check.py` swaps two
+Rename icons, drops a row and adds an overlapping button between the two reads.
 `Server.finish_action` (#838) sends `wait until` in place of the final settle when asked, then updates refs and
 runs an optional `ui find` for `read`. `t_steps` calls only the five input tools, keeps the same instance and
 deadline and stops on the first error. The check counts taps across a timeout and stalls a fake instance in a wait.
+`t_tap` (#1419 A4) resolves a repeated point once, or validates a whole `sequence` and resolves each target
+just before its tap. It checks `left()` before each delay and calls `finish_action` once, so intermediate lookups
+leave the reference tree intact for the final diff. `tap` answers when its events are queued, so before a `ref` or
+`text` after the first tap `drawn` sends `settle 500 32 50 tree 100`: without it the lookup read the old screen, and a label
+that moves was tapped at its old place. `tree` ends the wait on a screen that keeps animating. A failed tap stops the
+loop and reports how many were confirmed.
+`t_type` (#1419 A3) checks all the text before tapping. Each LF sends `key ENTER` and each nonempty line
+uses `type64` as in `journey.py`, preserving spaces and Unicode in one command without reading the host clipboard
+(`paste`). The reply reports the character count. Errors omit the rejected line's payload.
+`mcp-check.py` reads a multiline note back on Trips and checks an error from a stand-in that echoes its input.
 
 ## Code notes
 - **An app's restart in a session** (issue 658, docs/restart.md "In a browser tab"; the instance's side is host.md
@@ -700,6 +738,9 @@ deadline and stops on the first error. The check counts taps across a timeout an
   when a page asks, `--launchd` taking the socket on stdin; `SlotPack`: a session's data slot and `.device` folder
   zipped by the server (`handoff`) and unpacked by the agent into a `bm<12 hex>-0` slot, docs/beam.md phase 5; the page is
   `resources/dev/apksim/serve/serve.html`). Runs on a plain JVM with only apksim.jar: no Robolectric or Android there.
+- `BeamStore.sweep` (agent and `beam sweep`) expires saved sessions before `sweepBuilds` reads the remaining
+  holds. `beam forget --all --builds` calls `sweepBuilds` directly after the filtered pass. Calling the full sweep
+  here used to erase unrelated saves due for expiry even when the command reported zero matches.
 - **Hashing uploads** (2026-12-03): the agent hashes every build a page sends (SHA-256, as it is received:
   `Catalog.store`) and reads its v2/v3 signers, which digests the whole APK again (`ApkSigners`: SHA-256 of each 1 MB
   chunk, then of the chunks' digests), for the build's identity and its siblings' caches (`Serve.beamSiblings`). The
@@ -717,6 +758,10 @@ deadline and stops on the first error. The check counts taps across a timeout an
   app's second build 0.05 s (0.16). The bench's second build is the first with one asset added, its DEX files the
   same, so its classes come from the first build's packs by name: a rebuild after a code change looks them up by
   content (not timed). docs/beam.md "Measurements to keep" has the totals.
+- `BeamStore.scanSaved` lists readable saves even when it cannot list or read them all. Only `<12 lowercase hex>.json`
+  can be a save. Its id must match and its build hash must be usable, including for records predating signer
+  lists and labels. `savedBuilds` requires a complete scan before any build or cache removal. On failure the agent
+  logs the skipped sweep and retries as usual. The CLI exits 1. See `scripts/beam-retention-check.py`.
 - `FrameStream`: the screen as JPEG or H.264 frames for `apksim serve` (see "apksim serve"; H.264 is
   `video/H264Encoder`: VideoToolbox in `native/h264enc.m`, OpenH264 opened at run time in
   `native/linux/h264enc_linux.c`, `libh264enc`). On the Mac it opens a low-latency session, or an ordinary one when
@@ -731,7 +776,7 @@ deadline and stops on the first error. The check counts taps across a timeout an
   on its own thread, so one can stream while another drives.
 - `TabShell`: `tabshell limited|full BASE64`, an `adb shell` line a browser tab sent (`apksim serve` and `beam`,
   issue 397; docs/serve.md "Shell commands", docs/beam.md "adb commands in a session"), run by `AdbShell.runForTab` on
-  the control connection's own thread (the shell's commands wait for Host's loop) and answered `ok STATUS BASE64`.
+  the control connection's own thread (the shell's commands wait for Host's loop) and answered `ok STATUS BASE64`, and ` truncated` when the output was cut.
   `limited`: one command, only `am start`, `am broadcast` and `settings get|put` and `cat` of one file in the app's own folders (issue 408) for the app's own package
   (`TabShell.refusal`; anything else is status 126); `full` (a beamed session that asked for adb while its Mac's owner allows
   it, `allow-adb on`, read at each use): the whole shell, nothing streaming, a minute at most. Only the server sends it: it is not a command a tab may type.

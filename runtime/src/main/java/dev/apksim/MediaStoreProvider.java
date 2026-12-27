@@ -45,6 +45,7 @@ import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -76,7 +77,8 @@ import org.robolectric.shadows.ShadowEnvironment;
  * <p>The table is a SQLite database: media.db in the slot's device folder for a running instance (a saved picture is
  * still listed at the next launch), in memory for a test, as each test starts with an empty /sdcard. The files are the
  * truth: before every answer the folder is looked over ({@link #sync}), so what the app wrote with java.io.File or adb
- * pushed is listed and what was deleted is not, without the scan a device runs on its own.
+ * pushed is listed and what was deleted is not, without the scan a device runs on its own. Only one item, opened or
+ * asked for by its Uri, is answered without that while its row agrees with its own file ({@link #agrees}).
  */
 public final class MediaStoreProvider extends ContentProvider {
   static final String AUTHORITY = MediaStore.AUTHORITY;
@@ -128,7 +130,7 @@ public final class MediaStoreProvider extends ContentProvider {
   }
 
   /** A Uri taken apart: content://media/VOLUME/images/media/ID and its like. */
-  private record Target(String volume, Kind in, long id, boolean known) {
+  private record Target(String volume, Kind in, long id) {
     boolean item() {
       return id >= 0;
     }
@@ -363,7 +365,6 @@ public final class MediaStoreProvider extends ContentProvider {
   private static Target target(Uri uri) {
     List<String> s = uri.getPathSegments();
     String volume = s.isEmpty() ? "" : s.get(0);
-    long id = -1;
     if (s.size() >= 2) {
       Kind in = null;
       int idAt = 2;
@@ -379,18 +380,30 @@ public final class MediaStoreProvider extends ContentProvider {
           default -> null;
         };
       }
-      if (in != null && s.size() <= idAt + 1) {
-        if (s.size() == idAt + 1) {
-          try {
-            id = Long.parseLong(s.get(idAt));
-          } catch (NumberFormatException e) {
-            return new Target(volume, in, -1, false);
-          }
+      if (in != null && s.size() == idAt) return new Target(volume, in, -1);
+      if (in != null && s.size() == idAt + 1) {
+        String id = s.get(idAt);
+        for (int i = 0; i < id.length(); i++) {
+          if (id.charAt(i) < '0' || id.charAt(i) > '9') return new Target(volume, null, -1);
         }
-        return new Target(volume, in, id, true);
+        try {
+          return new Target(volume, in, Long.parseLong(id));
+        } catch (NumberFormatException tooLarge) {
+          // Unknown URI, as for a non-numeric ID.
+        }
       }
     }
-    return new Target(volume, null, -1, false);
+    return new Target(volume, null, -1);
+  }
+
+  /** Only update and delete can turn an empty item ID (dropped by getPathSegments) into a bulk change. */
+  private static Target mutationTarget(Uri uri) {
+    Target t = target(uri);
+    if (t.in == null || !t.item() && uri.getEncodedPath().endsWith("/")) {
+      throw new IllegalArgumentException("Unknown URL " + uri);
+    }
+    checkVolume(t);
+    return t;
   }
 
   private static void checkVolume(Target t) {
@@ -468,7 +481,7 @@ public final class MediaStoreProvider extends ContentProvider {
     try {
       synchronized (this) {
         SQLiteDatabase d = db();
-        sync(d);
+        if (!oneRow(t, args) || !agrees(d, t.id)) sync(d);
         SQLiteQueryBuilder qb = builder(uri, t, args, false);
         List<String> honored = new ArrayList<>();
         String selection = args.getString(ContentResolver.QUERY_ARG_SQL_SELECTION);
@@ -504,6 +517,12 @@ public final class MediaStoreProvider extends ContentProvider {
     } finally {
       StrictMode.setThreadPolicy(policy);
     }
+  }
+
+  /** Whether the answer is of one item's row alone: a selection may hold a subquery over the others. */
+  private static boolean oneRow(Target t, Bundle args) {
+    return t.item() && args.getString(ContentResolver.QUERY_ARG_SQL_SELECTION) == null
+        && args.getString(ContentResolver.QUERY_ARG_SQL_HAVING) == null;
   }
 
   private static String order(Bundle args, String[] sortColumns, List<String> honored) {
@@ -807,9 +826,7 @@ public final class MediaStoreProvider extends ContentProvider {
 
   @Override
   public int update(Uri uri, ContentValues initial, Bundle extras) {
-    Target t = target(uri);
-    if (t.in == null) throw new IllegalArgumentException("Unknown URL " + uri);
-    checkVolume(t);
+    Target t = mutationTarget(uri);
     Bundle args = extras == null ? Bundle.EMPTY : extras;
     StrictMode.ThreadPolicy policy = StrictMode.allowThreadDiskWrites();
     Set<Uri> changed = new LinkedHashSet<>();
@@ -903,9 +920,7 @@ public final class MediaStoreProvider extends ContentProvider {
 
   @Override
   public int delete(Uri uri, Bundle extras) {
-    Target t = target(uri);
-    if (t.in == null) throw new IllegalArgumentException("Unknown URL " + uri);
-    checkVolume(t);
+    Target t = mutationTarget(uri);
     StrictMode.ThreadPolicy policy = StrictMode.allowThreadDiskWrites();
     Set<Uri> changed = new LinkedHashSet<>();
     List<Long> ids;
@@ -936,7 +951,8 @@ public final class MediaStoreProvider extends ContentProvider {
         args.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS), null, null, null)) {
       while (c.moveToNext()) ids.add(c.getLong(0));
     }
-    if (ids.isEmpty() && t.item() && t.in.type != null && row(d, t.id) != null && !owned(d, t.id)) throw refused(d, uri, t);
+    if (ids.isEmpty() && t.item() && t.in.type != null && !t.volume.equals(MediaStore.VOLUME_INTERNAL)
+        && row(d, t.id) != null && !owned(d, t.id)) throw refused(d, uri, t);
     return ids;
   }
 
@@ -1079,6 +1095,26 @@ public final class MediaStoreProvider extends ContentProvider {
       tell(updated, ContentResolver.NOTIFY_UPDATE);
       tell(deleted, ContentResolver.NOTIFY_DELETE);
     });
+  }
+
+  /**
+   * Whether {@link #sync} would leave the item's row as it is, found out from its own file: a regular one, of the size
+   * and time last seen, whose path is the row's to the letter. The real path tells a rename that changed only the case
+   * and a folder replaced by a link, which sync does not follow. Then an item is opened without a walk of /sdcard; what
+   * else changed there is found, and told, at the next answer that lists a collection.
+   */
+  private static boolean agrees(SQLiteDatabase d, long id) {
+    Row r = row(d, id);
+    if (r == null || r.seen == null) return false;
+    Path file = r.file.toPath(), root = root().toPath();
+    if (!file.startsWith(root)) return false;
+    try {
+      BasicFileAttributes a = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      return a.isRegularFile() && stamp(a).equals(r.seen)
+          && file.toRealPath().equals(root.toRealPath().resolve(root.relativize(file)));
+    } catch (IOException e) {
+      return false;
+    }
   }
 
   /** A row as {@link #sync} compares it, and a file. */
@@ -1245,7 +1281,9 @@ public final class MediaStoreProvider extends ContentProvider {
   @Override
   public ParcelFileDescriptor openFile(Uri uri, String mode, CancellationSignal signal) throws FileNotFoundException {
     Target t = target(uri);
-    if (t.in == null || !t.item()) throw new FileNotFoundException("No item at " + uri);
+    if (t.in == null || !t.item() || t.volume.equals(MediaStore.VOLUME_INTERNAL)) {
+      throw new FileNotFoundException("No item at " + uri);
+    }
     checkVolume(t);
     boolean write = mode.contains("w");
     StrictMode.ThreadPolicy policy = StrictMode.allowThreadDiskWrites();
@@ -1253,7 +1291,7 @@ public final class MediaStoreProvider extends ContentProvider {
       File file;
       synchronized (this) {
         SQLiteDatabase d = db();
-        sync(d);
+        if (!agrees(d, t.id)) sync(d);
         Row r = row(d, t.id);
         if (r == null || t.in.rows() != null && !is(d, t.id, t.in.rows())) throw new FileNotFoundException("No item at " + uri);
         if (write ? !owned(d, t.id) : !is(d, t.id, readable())) throw refused(d, uri, t);

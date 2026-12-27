@@ -14,3 +14,5 @@ trap 'rm -rf "$OUT"' EXIT
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$PLATFORM" --manifest AndroidManifest.xml
 (cd "$OUT" && zip -q -X base.apk classes.dex)
 cp "$OUT/base.apk" "$ROOT/work/result-fixture.apk"
+# Committed beside the sources, so scripts/check-activity-results.py runs in CI without an Android SDK.
+cp "$OUT/base.apk" "$ROOT/testapks/result-fixture/result-fixture.apk"

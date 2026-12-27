@@ -1,11 +1,13 @@
 package dev.apksim;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.FileVisitResult;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -145,21 +147,91 @@ final class Storage {
     for (Path p : paths) Files.delete(p);  // walking does not follow links, so a link is removed, not its target
   }
 
+  static final String TRAINING_SLOTS = "APKSIM_APK_AOT_SLOTS";
+
+  private static Path slotParent(Path root, String pkg, String name) throws IOException {
+    Path stage = trainingStage(name);
+    return stage == null ? root.resolve("data").resolve(pkg) : stage;
+  }
+
+  // ApkAot runs one app per stage, always cold. A restart (exec) inherits the same directory.
+  // Accept only the builder's two directory names under STATE/tmp, never an arbitrary path.
+  // A missing or linked directory must never fall back to persistent slots or test reports.
+  static Path trainingStage(String name) throws FileNotFoundException {
+    String stage = System.getenv(TRAINING_SLOTS);
+    if (stage == null) return null;
+    String state = System.getenv("APKSIM_HOME");
+    if (!"apkaot".equals(name) || !"0".equals(System.getenv("APKSIM_STANDBY"))
+        || state == null || state.isEmpty() || !stage.matches("apkaot-[0-9]+/slots-[0-9]+")) {
+      throw new FileNotFoundException("invalid APK training slot directory");
+    }
+    Path tmp = Path.of(state, "tmp");
+    Path slots = tmp.resolve(stage);
+    if (!Files.isDirectory(tmp, LinkOption.NOFOLLOW_LINKS)
+        || !Files.isDirectory(slots.getParent(), LinkOption.NOFOLLOW_LINKS)
+        || !Files.isDirectory(slots, LinkOption.NOFOLLOW_LINKS)) {
+      throw new FileNotFoundException("missing or linked APK training slot directory");
+    }
+    return slots;
+  }
+
+  // Check before even reading a slot's locale. Ordinary launches use instance-1 and up, never instance-0
+  // (which an older --data-slots instance launch could have left behind).
+  private static String slotError(String name, String kept) {
+    if ("instance".equals(name)) return "--data-slots: instance is reserved for ordinary launches";
+    if (name != null && !name.matches("[a-z][a-z0-9]{0,15}")) return "bad --data-slots name: " + name;
+    if (kept != null) {
+      boolean ours = name == null ? kept.matches("default|instance-[1-9][0-9]{0,5}")
+          : kept.matches(name + "-(0|[1-9][0-9]{0,5})");
+      if (!ours) return "the restarted app's data slot " + kept + " is not one of this launch's";
+    }
+    return null;
+  }
+
+  /**
+   * The slot {@link #dataDir} takes for the app, found without taking it: the one a restarted app comes back to, else
+   * the first slot no instance holds (one not made yet counts). Its lock is tested and released, never kept. For
+   * reading the app's locale before the slot is taken (SimRunner's configuration). Null for a bad --data-slots name.
+   */
+  static Path peekDataDir(Path root, String pkg) throws IOException {
+    String name = System.getProperty("apksim.dataSlots");
+    String kept = Restarts.handed("slot");
+    if (slotError(name, kept) != null) return null;
+    Path parent = slotParent(root, pkg, name);
+    if (kept != null) return parent.resolve(kept);
+    for (int slot = 0; ; slot++) {
+      String slotName = name != null ? name + "-" + slot : slot == 0 ? "default" : "instance-" + slot;
+      Path dir = parent.resolve(slotName);
+      if (!Files.isDirectory(dir)) return dir;
+      try (FileChannel lock = FileChannel.open(dir.resolve(".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+        FileLock l = lock.tryLock();
+        if (l != null) {
+          l.release();
+          return dir;
+        }
+      }
+    }
+  }
+
   /**
    * The persistent data directory for this instance: the first free of default, instance-1, ... or, with
    * {@code --data-slots NAME} (apksim serve), of NAME-0, NAME-1, ..., which an ordinary launch never takes, so a
    * served session's --fresh never empties the owner's own data.
    */
   static Path dataDir(Path root, String pkg) throws IOException {
+    if (AppProcesses.data() != null) {  // the app's default process holds the slot, for as long as this one runs
+      heldSlot = AppProcesses.slot();
+      return AppProcesses.data();
+    }
     String name = System.getProperty("apksim.dataSlots");
-    if (name != null && !name.matches("[a-z][a-z0-9]{0,15}")) throw new IOException("bad --data-slots name: " + name);
+    String kept = Restarts.handed("slot");
+    String error = slotError(name, kept);
+    if (error != null) throw new IOException(error);
     // An app that restarted its process comes back in the slot it left (Restarts), and in no other: the instance that
     // held it is ending (a session starts the next one as soon as the launcher's client has gone), so it is waited for.
-    String kept = Restarts.slot();
+    Path parent = slotParent(root, pkg, name);
     if (kept != null) {
-      boolean ours = name != null ? kept.startsWith(name + "-") : kept.equals("default") || kept.startsWith("instance-");
-      if (!ours) throw new IOException("the restarted app's data slot " + kept + " is not one of this launch's");
-      Path dir = root.resolve("data").resolve(pkg).resolve(kept);
+      Path dir = parent.resolve(kept);
       Files.createDirectories(dir);
       for (long until = System.nanoTime() + 10_000_000_000L; ; ) {
         FileChannel lock = FileChannel.open(dir.resolve(".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -180,7 +252,7 @@ final class Storage {
     }
     for (int slot = 0; ; slot++) {
       String slotName = name != null ? name + "-" + slot : slot == 0 ? "default" : "instance-" + slot;
-      Path dir = root.resolve("data").resolve(pkg).resolve(slotName);
+      Path dir = parent.resolve(slotName);
       Files.createDirectories(dir);
       FileChannel lock = FileChannel.open(dir.resolve(".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
       FileLock l = lock.tryLock();

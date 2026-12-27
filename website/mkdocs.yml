@@ -140,6 +140,7 @@ nav:
       - 'Linux and Docker':
           - 'Overview': linux-and-docker.md
           - 'The Linux Image': linux-docker.md
+          - 'Windows with Docker Desktop': windows.md
       - 'Parallel Runs': parallel.md
       - 'Test Workers': workers.md
       - 'Pre-warmed Test Processes': test-pool.md

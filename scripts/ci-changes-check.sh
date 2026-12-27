@@ -20,6 +20,7 @@ want "native/elfloader.c" "code startup arm64 loader flutter"
 want "scripts/native-tmpfile-check.c" "code loader"
 want "native/linux/bionic_linux.c" "code arm64 flutter"
 want "runtime/src/main/java/dev/apksim/Libc.java" "code startup arm64 loader flutter"
+want "runtime/src/main/java/dev/apksim/LinuxVpn.java" "code startup arm64"
 want "runtime/src/main/java/dev/apksim/OsMemory.java" "code startup loader flutter"
 want "testapks/composeapp/app/src/main/kotlin/dev/apksim/composeapp/Settings.kt" "code app"
 # `affected` runs every device test, and instrument.py with all it imports.
@@ -35,6 +36,8 @@ for m in instrument subsystem-audit $(sed -n 's/^import \([a-z]*\)$/\1/p' script
   [[ "$got" == *affected=true* ]] || { echo "FAIL scripts/$m.py, which instrument.py or suitetimes.py loads, does not run affected" >&2; failed=1; }
 done
 want "scripts/share-check.py" "code"
+want "scripts/crash-capture/CrashCapture.java" "code"
+want "scripts/crash-capture/CrashCapture.java runtime/src/main/java/dev/apksim/Crashes.java" "code startup loader"
 want "wear-tile-host/build.gradle.kts scripts/build-tile-host.sh" "code"
 want "build.gradle.kts" "code startup arm64 cpu flutter"
 # The Flutter fixture, the script that builds its APKs, and what its check reaches: input and frames, surfaces, not a Mac's GPU code.
@@ -43,6 +46,12 @@ want "testapks/flutter-fixture/build.sh" "code arm64 flutter"
 want "scripts/ci-flutter-apk.sh scripts/flutter-check.py" "code arm64 flutter"
 want "runtime/src/main/java/dev/apksim/Host.java" "code startup flutter"
 want "runtime/src/main/java/dev/apksim/video/ShadowSimSurface.java" "code startup loader flutter"
+# VideoToolbox returns pictures in decode order. Only the Mac runs the batch path.
+for f in runtime/src/main/java/dev/apksim/video/{Frames,MediaFacts,MediaInput,Mp4,ShadowSimMediaMetadataRetriever,VideoToolbox}.java; do
+  exists "$f"
+  want "$f" "code startup loader flutter"
+done
+want "testapks/composeapp/app/src/androidTest/kotlin/dev/apksim/composeapp/MediaFilesTest.kt" "code loader affected"
 # (The commands its cases use: `open`, `rotate`, `fontscale`, `clipboard`, `keyboard`; `ui tree`.)
 want "runtime/src/main/java/dev/apksim/DeviceControls.java" "code startup flutter"
 want "runtime/src/main/java/dev/apksim/Control.java" "code startup flutter"
@@ -58,6 +67,11 @@ want "scripts/ci-load-image.sh" "code arm64 flutter image"
 want ".github/actions/linux-build/action.yml" "code arm64 flutter image"
 want ".github/workflows/release.yml" "code image package"
 want "scripts/crawl.py" "code package"
+# The licence list and texts are compared with the jars, and ship; the tables written from them are a document, which
+# the `changes` job compares.
+want "THIRD-PARTY-NOTICES.md" ""
+want "licenses/fonts.txt" "code package"
+want "licenses/components.tsv scripts/notices.py" "code package"
 want "scripts/appmap.py scripts/appmap.html" "code package"
 want "packaging/homebrew/apksim.rb" "code package"
 want "scripts/shipped-scripts-check.sh" "code package"
@@ -70,6 +84,7 @@ want ".github/workflows/ci.yml" "code loader affected flutter"
 want ".github/workflows/startup-gate.yml" "code startup"
 want ".github/workflows/main-commits.yml" "code"
 want "scripts/startup-gate.json" "code startup"
+exists scripts/crash-capture/CrashCapture.java runtime/src/main/java/dev/apksim/Crashes.java
 exists testapks/flutter-fixture/lib/main.dart testapks/flutter-fixture/build.sh scripts/ci-flutter-apk.sh scripts/flutter-check.py native/gpushader.m \
   runtime/src/main/java/dev/apksim/{Host,DeviceControls,Control,video/ShadowSimSurface}.java
 exists docker/Dockerfile docker/scripts.list docker/playground/check.py scripts/ci-load-image.sh scripts/compat-stubs.tsv native/elfloader.c \

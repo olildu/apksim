@@ -92,7 +92,8 @@ def parse_nodes(raw):
         attrs = {k: unquote(v) for k, v in ATTR.findall(m.group(6).strip())}
         out.append({"b": tuple(map(int, m.group(1, 2, 3, 4))), "field": "field" in flags or "password-field" in flags,
                     "click": "clickable" in flags, "text": attrs.get("text", ""), "hint": attrs.get("hint", ""),
-                    "desc": attrs.get("desc", ""), "pw": "password-field" in flags})
+                    "desc": attrs.get("desc", ""), "pw": "password-field" in flags,
+                    "id": attrs.get("id", ""), "role": attrs.get("role", "")})
     labelled = [n for n in out if n["text"] or n["desc"] or n["hint"]]
     drop = set()
     for i, n in enumerate(out):
@@ -102,6 +103,8 @@ def parse_nodes(raw):
             if len(inside) == 1 and not inside[0]["click"]:
                 inside[0]["click"], inside[0]["tap"], inside[0]["box"] = True, ((l + r) // 2, (t + b) // 2), n["b"]
                 inside[0]["field"] = inside[0]["field"] or n["field"]
+                inside[0]["pw"] = inside[0]["pw"] or n["pw"]
+                inside[0]["box_id"] = n["id"]
                 drop.add(i)
     return [n for i, n in enumerate(out) if i not in drop]
 
@@ -160,6 +163,27 @@ def center(n):
     return n.get("tap") or ((n["b"][0] + n["b"][2]) // 2, (n["b"][1] + n["b"][3]) // 2)
 
 
+def identity(n):
+    """Include the tapping box's id: repeated icons may differ only in their parents' test tags."""
+    return n["id"], n.get("box_id"), n["role"], n["click"], n["field"], n["pw"]
+
+
+def contains(n, point):
+    x, y = point
+    l, t, r, b = n.get("box", n["b"])
+    return l <= x < r and t <= y < b
+
+
+def valid_tap_target(target):
+    if not isinstance(target, dict):
+        return False
+    if target.keys() == {"ref"}:
+        return isinstance(target["ref"], str) and re.fullmatch(r"e[1-9][0-9]*", target["ref"]) is not None
+    if target.keys() == {"text"}:
+        return isinstance(target["text"], str) and bool(target["text"].strip())
+    return target.keys() == {"x", "y"} and all(type(v) is int for v in target.values())
+
+
 class Tree:
     """The last nodes an instance answered with, and the references handed out: e1, e2... never reused, so a reference
     stays the same node while it is on screen. A node keeps its reference when its text is unchanged (it may move: a
@@ -175,13 +199,36 @@ class Tree:
         free = list(range(len(old)))
         for n in new:
             n["ref"] = None
-        # 1. the same label and kind, nearest in order.
+        # A refresh between actions must not reassign a vanished row's ref to the first remaining
+        # sibling. Match repeated labels only at unchanged, unambiguous points, even in the fallback.
+        def key(n):
+            return identity(n), label(n)
+
+        def positions(group):
+            points = collections.defaultdict(list)
+            for n in group:
+                points[key(n)].append(center(n))
+            return points
+
+        before, after = positions(old), positions(new)
+        repeated = {k for group in (before, after) for k, pts in group.items() if len(pts) > 1}
+        ambiguous = {k for k in repeated if sorted(before[k]) != sorted(after[k])
+                     or len(set(before[k])) != len(before[k])}
+
+        def compatible(o, n):
+            if identity(o) != identity(n):
+                return False
+            if key(o) in repeated or key(n) in repeated:
+                return key(o) == key(n) and center(o) == center(n) and key(o) not in ambiguous
+            return True
+
+        # 1. the same label and kind.
         for n in new:
             if not label(n):
                 continue
             for i in free:
                 o = old[i]
-                if label(o) == label(n) and o["field"] == n["field"]:
+                if label(o) == label(n) and compatible(o, n):
                     n["ref"] = o["ref"]
                     n["_from"] = o
                     free.remove(i)
@@ -192,8 +239,7 @@ class Tree:
                 continue
             for i in free:
                 o = old[i]
-                if o["b"][:2] == n["b"][:2] and o["field"] == n["field"] and o["click"] == n["click"] and (
-                        label(o) or not label(n)):
+                if o["b"][:2] == n["b"][:2] and label(o) and compatible(o, n):
                     n["ref"], n["_from"] = o["ref"], o
                     free.remove(i)
                     break
@@ -202,7 +248,7 @@ class Tree:
             if n["ref"]:
                 continue
             for i in free:
-                if old[i]["b"] == n["b"] and not label(old[i]) and not label(n):
+                if old[i]["b"] == n["b"] and not label(old[i]) and not label(n) and compatible(old[i], n):
                     n["ref"], n["_from"] = old[i]["ref"], old[i]
                     free.remove(i)
                     break
@@ -387,7 +433,7 @@ class Instance:
         try:
             # Give a 60 s condition wait room to reply when the overall call budget allows.
             limit = 65 if text.startswith("wait until ") else 60
-            self.sock.settimeout(limit if rem is None else max(0.2, min(limit, rem)))
+            self.sock.settimeout(limit if rem is None else min(limit, rem))
             self.sock.sendall((text + "\n").encode())
             r = self.rf.readline()
         except OSError as e:
@@ -521,6 +567,13 @@ class Server:
         r = i.cmd("settle 2500 150")
         bg = " (app in background: call resume)" if "app in background" in r else ""
         return (bg if r.startswith("settled") else " (not settled: animating)" + bg)
+
+    def drawn(self, i):
+        """Wait until the last tap has been handled and drawn: `tap` answers once its events are queued, so a lookup right
+        after it reads the old screen. Bounded, and `tree` ends it early on a screen that never stops animating (a video
+        under its controls). Whatever it answers, the lookup that follows reads the screen as it is."""
+        rem = left()
+        i.cmd("settle %d 32 50 tree 100" % (500 if rem is None else max(0, min(500, int(rem * 1000) - 100))))
 
     def activity(self, i):
         a = i.cmd("activity").rsplit(".", 1)[-1]
@@ -664,11 +717,48 @@ class Server:
         if not old:
             raise Fail("%s is not on screen: call nodes" % ref)
         fresh = self.nodes(i)
-        same = [n for n in fresh if (label(n) == label(old) and n["field"] == old["field"]) and (
-            label(old) or n["b"] == old["b"])]
-        if not same:
-            raise Fail("%s is no longer on screen: call nodes" % ref)
-        return min(same, key=lambda n: abs(n["b"][0] - old["b"][0]) + abs(n["b"][1] - old["b"][1]))
+
+        def matches(n):
+            return identity(n) == identity(old) and label(n) == label(old)
+
+        def hint(n):
+            if n["field"]:
+                return "field"
+            return json.dumps(label(n)[:60], ensure_ascii=False) if label(n) else "button"
+
+        # Never chase the nearest of several identical labels after the list moves or one row disappears.
+        same = [n for n in fresh if matches(n)]
+        if same:
+            previous = [n for n in i.tree.nodes if matches(n)]
+            if len(previous) > 1 or len(same) > 1:
+                here = [n for n in same if center(n) == center(old)]
+                if len(here) != 1 or sorted(map(center, previous)) != sorted(map(center, same)):
+                    raise Fail("%s is ambiguous after the screen changed: call nodes or use a unique selector" % ref)
+                same = here
+            if not label(old) and old["b"] != same[0]["b"]:
+                same = []
+
+        # A dialog can leave the original node in the dump. Refuse a new control at the tap point,
+        # even when the old node still matches. A clickable row around a label can already be there.
+        target = same[0] if same else None
+        underneath = collections.Counter((identity(n), label(n)) for n in i.tree.nodes
+                                          if n is not old and contains(n, center(old)))
+        point = center(target or old)
+        blockers = []
+        for n in fresh:
+            if n is target or not (n["click"] or n["field"]) or not contains(n, point):
+                continue
+            key = identity(n), label(n)
+            if underneath[key] <= 0:
+                blockers.append(hint(n))
+            underneath[key] -= 1
+        if blockers:
+            raise Fail("%s: %d,%d is now occupied by %s: call nodes" % (ref, *point, ", ".join(blockers[:3])))
+        if target:
+            return target
+        known = {label(n) for n in i.tree.nodes}
+        new = [hint(n) for n in fresh if label(n) and label(n) not in known and not n["field"]]
+        raise Fail("%s is no longer on screen%s: call nodes" % (ref, " (new: " + ", ".join(new[:3]) + ")" if new else ""))
 
     def select(self, i, sel):
         """The on-screen nodes a selector names (the instance's `ui find`), each with its ref where the last answer has one."""
@@ -710,14 +800,11 @@ class Server:
         return ex[0]
 
     def tap_point(self, i, a):
-        before = self.prepare(i)
         if a.get("ref") or a.get("text") or a.get("selector"):
-            x, y = center(self.find(i, a))
-        elif "x" in a and "y" in a:
-            x, y = int(a["x"]), int(a["y"])
-        else:
-            raise Fail("give ref, text, selector, or x and y")
-        return before, x, y
+            return center(self.find(i, a))
+        if "x" in a and "y" in a:
+            return int(a["x"]), int(a["y"])
+        raise Fail("give ref, text, selector, or x and y")
 
     def action(self, name, a):
         for key in ("until", "read"):
@@ -766,27 +853,80 @@ class Server:
 
     def t_tap(self, a):
         i = self.get(a)
-        before, x, y = self.tap_point(i, a)
-        r = self.act(i, "tap %d %d" % (x, y))
-        return self.finish_action(i, "tap %d,%d %s" % (x, y, r if r != "ok" else "ok"), before, a)
+        count, delay = a.get("count", 1), a.get("delay_ms", 100)
+        if type(count) is not int or not 1 <= count <= 10:
+            raise Fail("count: expected 1 to 10")
+        if type(delay) is not int or not 0 <= delay <= 1000:
+            raise Fail("delay_ms: expected 0 to 1000")
+        sequence = a.get("sequence")
+        point = {k: a[k] for k in TAP_TARGET if k in a}
+        if "sequence" in a:
+            if not isinstance(sequence, list) or not 1 <= len(sequence) <= 50:
+                raise Fail("sequence: expected 1 to 50 targets")
+            if count != 1 or "selector" in a or point:
+                raise Fail("give sequence without count or a separate target")
+            # Validate the whole list first. A later target may only appear after the preceding tap.
+            for n, target in enumerate(sequence, 1):
+                if not valid_tap_target(target):
+                    raise Fail("sequence target %d: give ref, text, or integer x and y" % n)
+            count = len(sequence)
+        elif count > 1:
+            if "selector" in a and point:
+                raise Fail("give a selector without a separate target")
+            if "selector" not in a and not valid_tap_target(point):
+                raise Fail("count needs one ref, text, selector, or integer x and y")
+
+        before = self.prepare(i)
+        shifts = []
+        for k in range(count):
+            try:
+                pause = delay / 1000 if k else 0
+                remaining = left()
+                if remaining is not None and remaining <= pause:
+                    raise Fail("timed out before the next tap")
+                if pause:
+                    time.sleep(pause)
+                # Double taps stay at the same point. Resolve a sequence against the live screen.
+                if sequence or not k:
+                    if k and "x" not in sequence[k]:
+                        self.drawn(i)
+                    target = sequence[k] if sequence else a
+                    x, y = self.tap_point(i, target)
+                    if target.get("ref"):
+                        old = next(n for n in i.tree.nodes if n["ref"] == target["ref"])
+                        if center(old) != (x, y):
+                            shifts.append("%s shifted from %d,%d to %d,%d" % (old["ref"], *center(old), x, y))
+                r = self.act(i, "tap %d %d" % (x, y))
+            except Fail as e:
+                if count == 1:
+                    raise
+                raise Fail("tap %d of %d failed (%d confirmed, do not repeat): %s" % (k + 1, count, k, e))
+        head = "tap %d,%d %s" % (x, y, r) if count == 1 else "tap x%d %s" % (count, r)
+        if shifts:
+            head += " (" + ", ".join(shifts) + ")"
+        return self.finish_action(i, head, before, a)
 
     def t_type(self, a):
         i = self.get(a)
         t = a.get("text")
-        if not isinstance(t, str) or not t or any(ord(c) < 32 for c in t):
-            raise Fail("text: a non-empty string without control characters")
+        if not isinstance(t, str) or not t or any(ord(c) < 32 and c != "\n" for c in t):
+            raise Fail("text: a non-empty string with no control characters except newline")
+        try:
+            data = t.encode()
+        except UnicodeEncodeError:
+            raise Fail("text: expected valid Unicode") from None
         before = self.prepare(i)
         if a.get("ref") or a.get("tap_text") or a.get("selector"):
-            _, x, y = self.tap_point(i, {"ref": a.get("ref"), "text": a.get("tap_text"), "selector": a.get("selector"), "instance": i.id})
+            x, y = self.tap_point(i, {"ref": a.get("ref"), "text": a.get("tap_text"), "selector": a.get("selector")})
             self.act(i, "tap %d %d" % (x, y))
             self.settle(i)
-        r = "ok"
-        for part in re.split(r"( +)", t):  # the control channel collapses spaces: send them as key presses
-            if part.startswith(" "):
-                r = self.act(i, "key SPACE %d" % len(part))
-            elif part:
-                r = self.act(i, "type " + part)  # never logged here: only the length is echoed
-        return self.finish_action(i, "typed %d chars %s" % (len(t), r), before, a)
+        # type64 keeps spaces and Unicode together. Never echo its payload, even in a failed reply.
+        for index, part in enumerate(data.split(b"\n")):
+            if index:
+                self.act(i, "key ENTER")
+            if part and i.cmd("type64 " + base64.b64encode(part).decode()) != "ok":
+                raise Fail("type: instance rejected line %d" % (index + 1))
+        return self.finish_action(i, "typed %d chars ok" % len(t), before, a)
 
     def t_key(self, a):
         i = self.get(a)
@@ -1076,6 +1216,7 @@ def S(props=None, req=()):
 
 
 STR, INT = {"type": "string"}, {"type": "integer"}
+TAP_TARGET = {"ref": STR, "text": STR, "x": INT, "y": INT}
 SEL = {"type": "string", "description": "KEY=VALUE words, all must hold: text, textContains, desc, resId (testTag), role, "
                                         "clickable, enabled, field (true|false). E.g. resId=fab, desc=Rename role=Button"}
 TOOLS = [
@@ -1092,9 +1233,15 @@ TOOLS = [
     ("claim", "Reserve control writes for this connection for 10 idle minutes. Force takes over another writer.",
      S({"action": {"enum": ["acquire", "release", "force", "status"]}})),
     ("quit", "Stop an instance.", S()),
-    ("tap", "Tap a node by ref (e3), by text, by selector, or x,y. Answers with what changed on screen.", S(
-        {"ref": STR, "text": STR, "selector": SEL, "x": INT, "y": INT})),
-    ("type", "Type text (optionally tap ref/tap_text/selector first to focus a field).", S(
+    ("tap", "Tap by ref (e3), text, selector or x,y. Repeat at one point with count, or pass a sequence of ref, text "
+            "or x,y targets. Wait and report changes once at the end.", S(dict(TAP_TARGET, selector=SEL,
+        count={"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
+        delay_ms={"type": "integer", "minimum": 0, "maximum": 1000, "default": 100},
+        sequence={"type": "array", "minItems": 1, "maxItems": 50,
+                  "items": {"type": "object", "properties": TAP_TARGET, "additionalProperties": False,
+                            "oneOf": [{"required": ["ref"], "maxProperties": 1}, {"required": ["text"], "maxProperties": 1},
+                                      {"required": ["x", "y"], "maxProperties": 2}]}}))),
+    ("type", "Type text, pressing Enter for each newline (optionally tap ref/tap_text/selector first).", S(
         {"text": STR, "ref": STR, "tap_text": STR, "selector": SEL}, ["text"])),
     ("key", "Press a key (ENTER, DEL, TAB, ...).", S({"key": STR, "count": INT, "modifiers": {"type": "array", "items": STR}}, ["key"])),
     ("swipe", "Swipe by direction (up scrolls to later content; from the centre or a ref/text) or x1,y1,x2,y2.", S(

@@ -6,12 +6,21 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.shadows.ShadowActivity;
 
@@ -72,6 +81,8 @@ final class ActivityResults {
   private DocumentChooser chooser;
   private android.app.AlertDialog captureDialog;
   private Activity captureOver;
+  /** The on-screen picker of a headless run (-Dapksim.picker=screen), open while {@link #picking} waits on it. */
+  private PickerScreen screen;
 
   /** An in-app activity started for a result: its result goes to the requester when it finishes. */
   void started(ActivityController<? extends Activity> c, Request request) {
@@ -137,6 +148,71 @@ final class ActivityResults {
     };
   }
 
+  /**
+   * The types a picker offers. EXTRA_MIME_TYPES, when the app gives some, replace the intent's own type, as a device's
+   * picker does: a request for every type with image/heic and video/x-matroska offers those two, and nothing else.
+   * Otherwise {@code own}, the type of the intent (see {@link #picks}).
+   */
+  static String offered(String own, String[] extra) {
+    return extra != null && extra.length > 0 ? String.join(",", extra) : own;
+  }
+
+  /** The picker screen lists at most this many files, newest first. */
+  private static final int PICKER_MAX = 30;
+
+  /** A file the picker lists, with its time for the order. */
+  private record Found(Path path, FileTime time) {}
+
+  /**
+   * The regular files under the device's Pictures, DCIM and Download folders (recursively, hidden names skipped) whose
+   * type matches {@code types}, comma-separated MIME types with wildcards: newest first, at most PICKER_MAX. Each folder
+   * is walked once and closed; only a matching file is read for its time.
+   */
+  private static List<Path> matchingFiles(String types) {
+    List<String> wanted = java.util.Arrays.stream(types.split(",")).map(String::trim).toList();
+    Path root = Environment.getExternalStorageDirectory().toPath();
+    List<Found> found = new ArrayList<>();
+    for (String folder : List.of(Environment.DIRECTORY_PICTURES, Environment.DIRECTORY_DCIM, Environment.DIRECTORY_DOWNLOADS)) {
+      Path dir = root.resolve(folder);
+      if (!Files.isDirectory(dir)) continue;
+      try (Stream<Path> walk = Files.walk(dir)) {
+        for (Iterator<Path> it = walk.iterator(); it.hasNext(); ) {
+          Path p = it.next();
+          if (hidden(dir, p) || !typeMatches(p.getFileName().toString(), wanted) || !Files.isRegularFile(p)) continue;
+          found.add(new Found(p, Files.getLastModifiedTime(p)));
+        }
+      } catch (IOException | UncheckedIOException e) {
+        // an unreadable folder: the others still count
+      }
+    }
+    found.sort(Comparator.comparing(Found::time).reversed());
+    return found.stream().limit(PICKER_MAX).map(Found::path).toList();
+  }
+
+  private static boolean hidden(Path dir, Path p) {
+    for (Path part : dir.relativize(p)) {
+      if (part.toString().startsWith(".")) return true;
+    }
+    return false;
+  }
+
+  /** The MIME type of a file name by its extension, as Android's MimeTypeMap has it (null when unknown). */
+  static String mimeOf(String name) {
+    int dot = name.lastIndexOf('.');
+    if (dot < 0) return null;
+    return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT));
+  }
+
+  private static boolean typeMatches(String name, List<String> wanted) {
+    if (wanted.contains("*/*")) return true;
+    String type = mimeOf(name);
+    if (type == null) return false;
+    for (String w : wanted) {
+      if (w.equals(type) || (w.endsWith("/*") && type.startsWith(w.substring(0, w.length() - 1)))) return true;
+    }
+    return false;
+  }
+
   /** A for-result intent no activity here handles: a picker, something the Mac opens, or cancelled. */
   void outside(Request request) {
     Request r = request;
@@ -174,14 +250,23 @@ final class ActivityResults {
     if (picker && !SimWindow.isHeadless() && picking == null) {
       picking = r;
       pickingMultiple = intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) || intent.hasExtra("android.provider.extra.PICK_IMAGES_MAX");
-      String[] extra = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES);
-      pickTicket = SimWindow.pickFiles(mime + (extra == null ? "" : "," + String.join(",", extra)), pickingMultiple);
+      pickTicket = SimWindow.pickFiles(offered(mime, intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)), pickingMultiple);
       System.err.println("[apksim] file picker for " + action + " (" + mime + "); or answer with `pick FILE...` / `pick cancel`");
       return;
     }
     if (picker && SimWindow.isHeadless() && picking == null) {
       picking = r;
       pickingMultiple = intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+      String[] extra = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES);
+      if ("screen".equals(System.getProperty("apksim.picker"))) {
+        String types = offered(mime, extra);
+        // Posted: the requester's startActivityForResult returns before the picker shows, as on a device.
+        new Handler(Looper.getMainLooper()).post(() -> {
+          if (picking == r) showScreen(r, matchingFiles(types));
+        });
+        System.err.println("[apksim] file picker on screen (" + mime + "): tap a file, or Back to cancel");
+        return;
+      }
       System.err.println("[apksim] file picker waiting (" + mime + "): answer with `pick FILE...` or `pick cancel`");
       return;
     }
@@ -236,7 +321,10 @@ final class ActivityResults {
           .setTitle("Camera")
           .setMessage("Take a photo with the simulated camera?")
           .setPositiveButton("Take photo", (dlg, which) -> {
-            if (picking == r) pickCapture("");
+            if (picking == r) {
+              String reply = pickCapture("");
+              if (Answers.isFailed(reply)) System.err.println("[apksim] " + reply);
+            }
           })
           .setNegativeButton("Cancel", (dlg, which) -> {
             if (picking == r) answerPick(List.of());
@@ -266,6 +354,11 @@ final class ActivityResults {
     if (chooser != null) chooser.dismiss();
     chooser = null;
     closeCapture();
+    if (screen != null) {
+      PickerScreen s = screen;
+      screen = null;
+      s.close();
+    }
   }
 
   /** Polled each loop turn: the Mac panel's answer. */
@@ -284,6 +377,7 @@ final class ActivityResults {
       return;
     }
     if (chooser != null && chooser.over() != asks) show(() -> chooser.movedTo(asks));
+    if (screen != null) screen.moveTo(asks);
     if (captureDialog != null && captureOver != asks) {
       closeCapture();
       showCapture(asks, picking);
@@ -342,16 +436,19 @@ final class ActivityResults {
       return Answers.failed("error: could not read EXTRA_OUTPUT: " + e.getMessage());
     }
     if (out != null) {
+      String error = null;
       try (java.io.OutputStream os = r.requester().getContentResolver().openOutputStream(out)) {
         if (os == null || !frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, os)) {
-          deliver(r, Activity.RESULT_CANCELED, null);
-          return Answers.failed("error: could not write EXTRA_OUTPUT " + out);
+          error = "could not write EXTRA_OUTPUT " + out;
         }
       } catch (java.io.IOException | RuntimeException e) {
-        deliver(r, Activity.RESULT_CANCELED, null);
-        return Answers.failed("error: could not write EXTRA_OUTPUT " + out + ": " + e.getMessage());
+        error = "could not write EXTRA_OUTPUT " + out + ": " + e.getMessage();
       } finally {
         frame.recycle();
+      }
+      if (error != null) {
+        deliver(r, Activity.RESULT_CANCELED, null);
+        return Answers.failed("error: " + error);
       }
       deliver(r, Activity.RESULT_OK, new Intent());
       return "captured " + out;
@@ -430,6 +527,22 @@ final class ActivityResults {
     picking = null;
     deliver(r, Activity.RESULT_OK, new Intent().setData(uri).addFlags(flags));
     return null;
+  }
+
+  /** Opens the on-screen picker over the requester; the requester is gone, it is cancelled. */
+  private void showScreen(Request r, List<Path> files) {
+    if (r.requester().isFinishing() || r.requester().isDestroyed()) {
+      answerPick(List.of());
+      return;
+    }
+    screen = new PickerScreen(r.requester(), files,
+        file -> {
+          if (picking == r) answerPick(List.of(file.toString()));
+        },
+        () -> {
+          if (picking == r) answerPick(List.of());
+        });
+    screen.show();
   }
 
   private String answerPick(List<String> paths) {

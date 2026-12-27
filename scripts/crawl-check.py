@@ -33,7 +33,8 @@ Usage: crawl-check.py [--apk APK] [--out DIR] [--quick] [--docker IMAGE] [-j N] 
    was launched again on an emptied slot, `relaunches`, for those two files), and with `--keep-app-state` it is not
    (what a walk did before: later captures saw what earlier taps had written).
 12. `--keep-data -j 2` from a slot prepared by a launch that tapped Write: the slot screen shows the prepared values,
-   the second instance is used, the prepared slot's files are unchanged and no copy is left (not with --docker).
+   the second instance is used, the prepared slot's files are unchanged and no copy is left. This check uses its own
+   temporary APKSIM_HOME for both preparation and the walk. Skipped with --docker and --part walk.
 13. A walk stopped with SIGTERM while it explores depth 1 exits 143 within 4 s with crawl.json written (`stopped`,
    `cut_by`, `unexplored` ids); `--seed` on it with `--only-file` of those ids ends with walk 1's screens and
    transitions, every screen captured.
@@ -51,7 +52,9 @@ Usage: crawl-check.py [--apk APK] [--out DIR] [--quick] [--docker IMAGE] [-j N] 
 --quick (CI, where the image is slow) walks to depth 2 and leaves out what only prints a time. --docker IMAGE runs crawl.py in the Linux image
 (`--entrypoint crawl.py`, OUT mounted at /work) as scripts/ci-smoke.sh does. Exit status 1 on any failed expectation.
 """
-import argparse, concurrent.futures, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time
+import argparse, concurrent.futures, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+from contextlib import contextmanager
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,7 +94,134 @@ class CrawlFailure(Exception):
     """Raised when a crawl subprocess exits unexpectedly or omits crawl.json."""
 
 
-def crawl(apk, out, *extra, expect=(0, 1), mounts=()):
+@contextmanager
+def defer_stop():
+    # Don't lose the child between fork and Popen returning its handle, or interrupt its reaping.
+    pending = []
+    saved = {s: signal.signal(s, lambda n, _f: pending.append(n)) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+    if pending:
+        sys.exit(128 + pending[0])
+
+
+def child_exited(proc):
+    """Observe exit without reaping. Keep the session leader's PID reserved until the last group signal."""
+    if proc.returncode is not None:
+        raise CrawlFailure("lost the child before shutdown")
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, proc.pid, flags) is not None
+    # Python before 3.13 on macOS, as in accounting.py. Darwin siginfo_t has si_pid in its fourth int.
+    import ctypes
+    info = (ctypes.c_int * 64)()
+    if ctypes.CDLL(None, use_errno=True).waitid(os.P_PID, proc.pid, info, flags) < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return info[3] == proc.pid
+
+
+def group_done(proc):
+    if not child_exited(proc):
+        return False
+    # killpg(..., 0) counts zombies on Linux and can report EPERM for a lone zombie on macOS.
+    # Require the unreaped leader in the result. A partial or failed lookup can't prove shutdown.
+    result = subprocess.run(["/bin/ps", "-g", str(proc.pid), "-o", "pid=,pgid=,state="],
+                            capture_output=True, text=True, timeout=2)
+    rows = [line.split() for line in result.stdout.splitlines()]
+    if (result.returncode or result.stderr or any(len(row) != 3 or row[1] != str(proc.pid) for row in rows)
+            or not any(row[0] == str(proc.pid) and row[2].startswith("Z") for row in rows)):
+        raise CrawlFailure("cannot verify the child process group")
+    return all(row[2].startswith("Z") for row in rows)
+
+
+def wait_for(proc, done, seconds):
+    deadline = time.monotonic() + seconds
+    while not done(proc):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def finish_child(proc):
+    if not group_done(proc):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                if not group_done(proc):
+                    raise
+                break
+            if wait_for(proc, group_done, 5):
+                break
+        else:
+            raise CrawlFailure("child group still running after KILL")
+    proc.wait(timeout=1)  # only reap after the whole group has stopped
+
+
+class KeepRun:
+    """Private state for check 12. Leave it in place if a child might still be using it."""
+
+    def __init__(self):
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise CrawlFailure("check 12 needs to reap its own children")
+        self.state = os.path.realpath(tempfile.mkdtemp(prefix="crawl-keep-"))
+        self.env = dict(os.environ, APKSIM_HOME=self.state, APKSIM_STANDBY="0", APKSIM_NO_TRAIN="1",
+                        APKSIM_APK_AOT="0", APKSIM_NO_DEFAULTS="1", APKSIM_DEVICE_PROFILE="")
+        self.safe = True
+        self.notes = []
+
+    @contextmanager
+    def child(self, cmd, phase):
+        with tempfile.TemporaryFile() as log:
+            proc = None
+            try:
+                with defer_stop():
+                    proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=log,
+                                            stderr=subprocess.STDOUT, start_new_session=True)
+                    self.safe = False
+                yield proc
+            finally:
+                with defer_stop():
+                    try:
+                        if proc is not None:
+                            finish_child(proc)
+                            self.safe = True
+                    finally:
+                        self.record(phase, proc, log)
+
+    def record(self, phase, proc, log):
+        # The raw output can include app text, arguments and paths. Only keep known progress markers.
+        size = os.fstat(log.fileno()).st_size
+        tail = os.pread(log.fileno(), 16384, max(0, size - 16384))
+        markers = re.findall(rb"\[apksim\] (?:control port|data slot|exit -?\d{1,3})|"
+                             rb"\[new\] (?:depth \d{1,4}|\d{1,6} screens)|FATAL EXCEPTION|"
+                             rb"OutOfMemoryError|NoClassDefFoundError|UnsatisfiedLinkError|"
+                             rb"Permission denied|No space left on device|timed out", tail)
+        code = proc.returncode if proc is not None else None
+        self.notes.append(f"{phase} exit={code} output={size} bytes, shutdown verified={self.safe}")
+        self.notes.extend(m.decode() for m in markers[-20:])
+
+    def __enter__(self):
+        self.failures_before = len(failures)
+        return self
+
+    def __exit__(self, exc, value, traceback):
+        if self.safe:
+            shutil.rmtree(self.state)
+        else:
+            print(f"crawl-check: shutdown uncertain, kept state at {self.state}", file=sys.stderr)
+        if exc or not self.safe or len(failures) != self.failures_before:
+            with tempfile.NamedTemporaryFile(mode="w", prefix="crawl-keep-", suffix=".log", delete=False) as f:
+                print(*self.notes, sep="\n", file=f)
+            print(f"crawl-check: private diagnostics in {f.name}", file=sys.stderr)
+
+
+def crawl(apk, out, *extra, expect=(0, 1), mounts=(), keep_run=None):
     """[mounts]: (host file, container path) pairs added with --docker (the image's state folder is /opt/apksim/work)."""
     if DOCKER:
         image, platform, work = DOCKER
@@ -105,7 +235,13 @@ def crawl(apk, out, *extra, expect=(0, 1), mounts=()):
     except OSError:
         pass
     t0 = time.time()
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if keep_run is None:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    else:
+        with keep_run.child(cmd, "walk") as child:
+            if not wait_for(child, child_exited, 600):
+                raise CrawlFailure("keep-data walk timed out after 600 seconds")
+        p = subprocess.CompletedProcess(cmd, child.returncode, "")
     secs = time.time() - t0
     with _LOCK:
         print(f"     crawl {' '.join(extra)[:110]}: {secs:.0f} s, exit {p.returncode}", flush=True)
@@ -219,6 +355,58 @@ def walk_1(args, starts, matrix, opts, a_dir):
     return doc, screens, secs_a, secs_g
 
 
+def prepare_slot(apk, run, prepared):
+    # A cold launch execs the JVM with the launcher's PID. Its own scratch folder gives the bound port.
+    cmd = [os.path.join(ROOT, "apksim"), "--headless", "--control", "auto", "--data-slots", "ckprep", apk]
+    with run.child(cmd, "preparation") as child:
+        def require_live():
+            if child_exited(child):
+                raise CrawlFailure("slot preparation exited early")
+
+        port_file = Path(run.state, "tmp", str(child.pid), "control.port")
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            require_live()
+            try:
+                port = port_file.read_text().strip()
+            except FileNotFoundError:
+                port = ""
+            if port:
+                break
+            time.sleep(0.05)
+        else:
+            raise CrawlFailure("slot preparation did not publish its control port")
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) <= 65535:
+            raise CrawlFailure("invalid slot preparation port")
+
+        # Never reconnect between identification and input, even if another instance takes the port.
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=5) as sock, sock.makefile("rb") as replies:
+            sock.settimeout(30)
+
+            def send(command):
+                require_live()
+                sock.sendall((command + "\n").encode())
+
+            def ask(command):
+                send(command)
+                reply = replies.readline(65536)
+                if not reply.endswith(b"\n"):
+                    raise CrawlFailure(f"incomplete reply to {command}")
+                return reply.decode().strip()
+
+            if ask("ping") != "pong" or f" pid={child.pid} data={prepared} clockAheadMs=" not in ask("stats"):
+                raise CrawlFailure("control did not identify the preparation process and slot")
+            for command in ("open apksim://slot", "wait until text=Write timeout=15000", "tap-text Write",
+                            "wait until textContains=sdcard=written timeout=15000"):
+                if not ask("checked " + command).startswith("ok "):
+                    raise CrawlFailure(f"slot preparation failed at {command}")
+            send("quit")  # exits without a reply, flushing Settings
+        if not wait_for(child, child_exited, 60):
+            raise CrawlFailure("slot preparation timed out after quit")
+    if child.returncode != 0:
+        raise CrawlFailure(f"slot preparation exited with {child.returncode}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apk", default=DEFAULT_APK)
@@ -324,6 +512,43 @@ def main():
         check("--serial" in ex.options and any(o.startswith("secure:android_id=") for o in ex.options),
               "every instance has the same serial and ANDROID_ID", str(ex.options))
         check("--no-autofill" in ex.options and "crawl" in ex.options, "launches have no autofill and a data-slot namespace of their own", str(ex.options))
+        scroll_ms = int(crawl_mod.SCROLL_SETTLE.split()[1])
+        scroll_fast_ms = int(crawl_mod.SCROLL_SETTLE_FAST.split()[1])
+        check(scroll_ms >= 6000 and scroll_fast_ms >= 6000 and "tree" in crawl_mod.SCROLL_SETTLE,
+              "real-time drag settle budget covers a slow software-rendered scroll",
+              f"{crawl_mod.SCROLL_SETTLE!r}, {crawl_mod.SCROLL_SETTLE_FAST!r}")
+        # Verify reach() settles every real-time drag (in steps and extra) with SCROLL_SETTLE, including fast-drag fallback.
+        class _FakeInst(crawl_mod.Instance):
+            def __init__(self, fast_drag_ok):
+                self.ctx = {"lock": crawl_mod.threading.Lock(), "unsettled": set(), "explore_fast": False}
+                self.calls = []
+                self.fresh_at_root = False
+                self.baseline = None
+                self.last_settled = True
+                self.moving = False
+                self.layered = False
+                self.fast_drag_ok = fast_drag_ok
+            def fresh_start(self, relaunch=True, start=None): return False
+            def configure(self, combo): pass
+            def say(self, cmd):
+                self.calls.append(cmd)
+                if cmd.startswith("fast-drag ") and not self.fast_drag_ok:
+                    return "unknown command"
+                return "ok"
+            def from_launch_data(self): return False
+            def uncover(self): pass
+            def look(self): return {"id": "A-00000000", "activity": "A", "recs": []}
+        fi = _FakeInst(fast_drag_ok=True)
+        fi.reach({"start": None, "steps": ["drag 1 2 3 4 300", "tap 5 6"]}, extra=["drag 7 8 9 10 300"], explore_fast=False)
+        drag_settles = [fi.calls[i + 1] for i, c in enumerate(fi.calls[:-1]) if c.startswith("drag ")]
+        fi2 = _FakeInst(fast_drag_ok=False)
+        fi2.ctx["explore_fast"] = True
+        fi2.reach({"start": None, "steps": []}, extra=["drag 7 8 9 10 300"], explore_fast=True)
+        fb_settles = [fi2.calls[i + 1] for i, c in enumerate(fi2.calls[:-1]) if c.startswith("drag ")]
+        check(drag_settles == [crawl_mod.SCROLL_SETTLE, crawl_mod.SCROLL_SETTLE]
+              and fb_settles == [crawl_mod.SCROLL_SETTLE_FAST],
+              "reach() settles real-time drags (and fast-drag fallback) with SCROLL_SETTLE",
+              f"base={drag_settles} fallback={fb_settles}")
         p = subprocess.run([sys.executable, CRAWL, args.apk, "--out", os.path.join(args.out, "unit-keep"), "--keep-data", "--base", args.apk],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         check(p.returncode == 2 and "--keep-data" in p.stdout, "--keep-data with --base is refused", p.stdout[-200:])
@@ -662,6 +887,15 @@ def main():
 
     def task_unstable():
         # 15: unstable screens
+        import copy
+        import tempfile
+
+        def tick_index(texts):
+            lines = [i for i, t in enumerate(texts) if t.startswith("tick ")]
+            if len(lines) == 1 and re.fullmatch(r"tick \d{4,}", texts[lines[0]]):
+                return lines[0]
+            return None
+
         u_seed, u_diff = os.path.join(args.out, "unstable-seed"), os.path.join(args.out, "unstable-diff")
         tick_u, fail_u = "apksim://unstable?mode=tick", "apksim://unstable?mode=fail"
         ustarts = ["--start", tick_u, "--start", fail_u, "--start", "apksim://composeapp/home", "--max-depth", "1",
@@ -675,16 +909,46 @@ def main():
               "a screen reached while a request failed is unstable, the request named", str(fail_s.get("unstable")))
         check(bool(home_s) and not home_s.get("unstable"), "a still screen is not", str(home_s.get("unstable")))
         ids = [s["id"] for s in (tick_s, fail_s, home_s) if s]
-        doc_ud, _, p_ud = crawl(args.apk, u_diff, "--matrix", "appearance=light", "-j", str(min(pj, 3)), "--seed", wpath(u_seed),
-                                "--only", ",".join(ids), "--diff-seed", expect=(0, 1))
+        # Two walks can sample the same number. Change only the copied text to a value the app cannot show.
+        # Keep the real captures and leave the original walk (root-owned with --docker) untouched.
+        texts = tick_s.get("texts", [])
+        index = tick_index(texts)
+        if index is None:
+            check(False, "the seed has exactly one numeric tick line", str(texts)[:400])
+            return
+        tick_id = tick_s["id"]
+        with tempfile.TemporaryDirectory(dir=args.out) as seed:
+            # A reused output folder can contain unrelated files. Only the walk and its captures belong in the seed.
+            shots = os.path.join(u_seed, "screens")
+            if os.path.islink(shots):
+                raise CrawlFailure("the tick walk's capture directory is a symbolic link")
+            copied = copy.deepcopy(doc_us)
+            next(s for s in copied["screens"] if s["id"] == tick_id)["texts"][index] = "tick ----"
+            try:
+                shutil.copytree(shots, os.path.join(seed, "screens"), symlinks=True, copy_function=shutil.copyfile)
+                with open(os.path.join(seed, "crawl.json"), "w") as f:
+                    json.dump(copied, f)
+            except OSError as e:
+                raise CrawlFailure(f"cannot prepare the tick seed: {e}"[:600]) from e
+            doc_ud, _, p_ud = crawl(args.apk, u_diff, "--matrix", "appearance=light", "-j", str(min(pj, 3)), "--seed", wpath(seed),
+                                    "--only", ",".join(ids), "--diff-seed", expect=(0, 1))
         noisy = [(p["status"], p["id"] or p["base"]) for p in doc_ud.get("compare", []) if p["status"] in ("changed", "new", "gone")]
         left = {u["id"] or u["base"] for u in doc_ud.get("unstable", [])}
         check(not noisy and p_ud.returncode == 0 and left <= set(ids) - {home_s.get("id")}
               and all(p["status"] == "same" for p in doc_ud.get("compare", []) if p["id"] == home_s.get("id")),
               "the same build against that seed: no unstable screen is changed, new or gone, and the run passes",
-              f"exit {p_ud.returncode}, {noisy}, unstable {sorted(left)}")
-        check(tick_s.get("id") in left, "the ticking screen, whose text differs from the seed's, is listed as unstable",
-              str(doc_ud.get("unstable")))
+              f"exit {p_ud.returncode}, {noisy}, unstable {sorted(left)}"[:600])
+        replay = next((s for s in doc_ud["screens"] if s["id"] == tick_id), {})
+        pair = next((p for p in doc_ud.get("compare", []) if p["base"] == tick_id), {})
+        listed = next((u for u in doc_ud.get("unstable", []) if u["id"] == tick_id), {})
+        fresh = replay.get("texts", [])
+        detail = (f"seed {str(texts)[:300]}, replay {str(fresh)[:300]}, flaky {str(replay.get('flaky'))[:200]}, "
+                  f"pair {str(pair)[:600]}, unstable {str(listed)[:300]}, findings {str(doc_ud['findings'])[:400]}, "
+                  f"output {p_ud.stdout[-600:]}")
+        check(tick_index(fresh) is not None, "the replay read a fresh numeric tick line", detail)
+        check(pair.get("id") == tick_id and pair.get("status") == "unstable" and pair.get("was") == "changed"
+              and listed.get("base") == tick_id and listed.get("was") == "changed",
+              "the ticking screen, whose text differs from the seed's, is listed as unstable", detail)
 
     def run_task(fn):
         try:
@@ -724,21 +988,10 @@ def main():
         print(f"     walk with --record-deps {timings['deps']:.0f} s{without} ({timings['dscreens']} screens)")
 
     # 12: --keep-data with two instances (Mac only)
-    if not DOCKER and args.part != "walk":
-        ref = state_ref.get("ref")
-        state = snapshot.state_dir()
-        data = os.path.join(state, "cache", "data", "dev.apksim.composeapp")
+    def task_keep_data(run):
+        data = os.path.join(run.state, "cache", "data", "dev.apksim.composeapp")
         prepared = os.path.join(data, "ckprep-0")
-        prep = subprocess.Popen([os.path.join(ROOT, "apksim"), "--headless", "--fresh", "--control", "7487",
-                                 "--data-slots", "ckprep", args.apk], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-        drive = [sys.executable, os.path.join(ROOT, "scripts", "drive.py"), "7487"]
-        for _ in range(90):
-            if "pong" in subprocess.run(drive + ["ping"], capture_output=True, text=True).stdout:
-                break
-            time.sleep(1)
-        subprocess.run(drive + ["wait 1500", "open apksim://slot", "wait 2000", "tap-text Write", "wait 1500", "quit"],
-                       capture_output=True)
-        prep.wait(timeout=60)
+        prepare_slot(args.apk, run, prepared)
 
         def tree_sum():
             h = hashlib.sha256()
@@ -753,18 +1006,34 @@ def main():
         before = tree_sum()
         kd_dir = os.path.join(args.out, "keep-data")
         doc19, timings["k"], _ = crawl(args.apk, kd_dir, "--start", "apksim://slot", "-j", "2", "--matrix", "appearance=light",
-                                       "--max-depth", "1", "--keep-data", "--", "--data-slots", "ckprep")
+                                       "--max-depth", "1", "--keep-data", "--", "--data-slots", "ckprep", keep_run=run)
         seen = root_capture(doc19, kd_dir)
+        ref = state_ref.get("ref")
+        written = "at app start: setting=written seed=null sdcard=written"
+        shown = any(s["path"] == {"start": "apksim://slot", "steps": []} and written in s.get("texts", [])
+                    for s in doc19["screens"])
         bad = [f for f in doc19["findings"] if f["kind"] in ("replay", "capture", "flaky")]
-        left = [n for n in os.listdir(data) if re.match(r"k[0-9a-f]{8}\d+-0(\.device)?$", n)]
-        logs = os.listdir(os.path.join(kd_dir, "logs"))
-        check(seen is not None and seen != ref and not bad and tree_sum() == before and not left
-              and any("instance-1." in n for n in logs),
+        left = sorted(set(os.listdir(data)) - {"ckprep-0", "ckprep-0.device"})
+        unchanged = tree_sum() == before
+        # The output directory may have logs from earlier runs. Look for this run's slot copies.
+        workers = {i for i in (0, 1) for log in Path(kd_dir, "logs").glob(f"*-instance-{i}.*.log")
+                   if f"[apksim] data slot {data}/k" in log.read_text(errors="replace")}
+        check(shown and seen is not None and ref is not None and seen != ref and not bad and unchanged and not left
+              and workers == {0, 1},
               "--keep-data -j 2: both instances start from copies of the prepared slot, which is left as it was",
-              f"prepared values shown: {seen != ref}, findings {[f['detail'][:80] for f in bad]}, prepared slot unchanged: "
-              f"{tree_sum() == before}, copies left {left}, second instance used: {any('instance-1.' in n for n in logs)}")
-        for d in (prepared, prepared + ".device"):
-            shutil.rmtree(d, ignore_errors=True)
+              f"prepared values shown: {shown}, findings {len(bad)}, prepared slot unchanged: "
+              f"{unchanged}, copies left {len(left)}, workers: {sorted(workers)}")
+
+    if not DOCKER and args.part != "walk":
+        handlers = {s: signal.signal(s, lambda n, _f: sys.exit(128 + n)) for s in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            with KeepRun() as run:
+                task_keep_data(run)
+        except (CrawlFailure, OSError, UnicodeError, subprocess.TimeoutExpired) as e:
+            check(False, f"--keep-data: {e}")
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
 
     if args.part != "sweep":
         print(f"timings: walk+captures {secs_a:.0f} s ({len(screens)} screens, {len(doc['edges'])} transitions), "
@@ -780,4 +1049,5 @@ def main():
     print("crawl-check: all passed")
 
 
-main()
+if __name__ == "__main__":
+    main()

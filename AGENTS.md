@@ -64,14 +64,16 @@ command or issue number, `grep -rn NAME docs/internals docs`.
 - `robolectric-overrides.md`: apksim's copies of Robolectric classes, direct call sites, the gap tripwire (`Gaps`).
 - `rendering.md`: `HwRenderer`, AGSL on Metal, `GpuBitmaps`, "GLES". `hwui-gpu-spike.md`: the HWUI-on-GPU go/no-go.
 - `media.md`: "Video", audio, "Camera", "Per-instance costs", `Autofill`.
+- `app-widgets.md`: home screen widgets: the widget service.
 - `webview.md`: WebView pages on the Mac's WKWebView (`webview/`, `webview.m`): how they stay off the network, what is not done.
 - `network.md`: "Network": the tap, record, replay, conditions, connectivity.
 - `storage-and-device.md`: data slots, /sdcard, Settings, `DevicePaths`, `SysFiles`.
 - `adb.md`: "adb device". `serve-and-beam.md`: "apksim serve", `apksim beam`, "MCP server".
 - `recording.md`: the flight recorder, `apksim replay`, journeys, `--coverage`, `--record-profile`.
 - `health-services.md`: Wear OS Health Services. `wear-tiles.md`: the `tile` command, the tile host APK. `wear-weather.md`: a watch's weather.
-  `wear-home.md`: `--launcher`, the watch face and list of apps behind an app.
+  `wear-home.md`: `--launcher`, the watch face and list of apps behind an app. `wear-complications.md`: the `complication` command.
 - `fold-and-skins.md`: folding devices, skins. `external-binders.md`: `ExternalBinders`.
+- `app-processes.md`: an app's other processes (`android:process`, `--processes declared`).
 - `external-service-trace-note.md`: the Google Play services pilots (`WearablePilot`, `FusedLocationPilot`).
 - `wearable.md`: the Wearable Data Layer that `--experimental-gms-wearable` answers.
 - `native.md`: the ELF loader and the bionic shim.
@@ -91,6 +93,10 @@ owner asks.
 - Work on a branch, push it, `gh pr create`, wait for the required checks, then make it one commit on `main`:
   `gh pr merge N --squash --author-email 7216340+aglose@users.noreply.github.com` (`--rebase` when a PR's commits are
   worth keeping apart).
+- Once review is complete and all four required checks have passed or CI has skipped them, merge without waiting
+  for unrelated advisory jobs. Check each name on the current commit because some jobs appear late. Respect explicit
+  holds and investigate relevant failures. If an advisory job is the only test of the change, wait for it or verify it
+  on `main` (docs/internals/scripts-docs-ci.md, "How long a pull request waits").
 - Keep branches current by rebasing on `origin/main` and `git push --force-with-lease` on your own branch, not by merging
   `main` in. A branch cut from another PR's branch is rebased once that PR lands: `git rebase --onto origin/main
   OLD_PARENT_TIP` (the parent's squash is a new commit, so a plain rebase would replay the parent's commits).
@@ -126,7 +132,9 @@ owner asks.
 
 ## Rules for every session
 - Do not `pkill -f dev.apksim.Main`: the owner may have their own instance open (for example, logged in to their app),
-  and standbys match it too. Quit your instances with `drive.py PORT quit`, standbys with `./apksim --stop-standbys`.
+  and standbys match it too. Quit your instances with `python3 scripts/drive.py PORT quit` (even if an instance appears
+  hung), and standbys with `./apksim --stop-standbys`. If `quit` fails or times out, stop and report it—a port can be
+  reused, so never send a signal to a process based on a port lookup.
 - Do not type or paste the owner's real passwords; they sign in themselves (Cmd+V in the window pastes the
   clipboard; 1Password fills in only Chrome).
   Do not read, print or edit `work/autofill/<package>.properties`, the owner's saved sign-in: what a tool prints stays in

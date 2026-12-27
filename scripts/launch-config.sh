@@ -17,11 +17,14 @@ file_of() {  # NAME -> path ("" is the defaults)
 # when the next word does not start with a dash (so -e KEY VALUE is not supported here; put it on the command line).
 parse() {
   NAME=""
-  if [[ $# -gt 0 && "$1" != -* ]]; then NAME="$1"; shift; fi
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    [[ -n "$1" ]] || die "a name cannot be empty"
+    NAME="$1"; shift
+  fi
   LINES=()
   while [[ $# -gt 0 ]]; do
     [[ "$1" == --* ]] || die "expected an --option, got '$1'"
-    case "$1" in --config|--no-defaults|--plugin) die "$1 cannot be saved" ;; esac
+    case "$1" in --help|--config|--no-defaults|--plugin) die "$1 cannot be saved" ;; esac
     [[ "$1" == --engine && ( -z "$NAME" || "$NAME" == defaults ) ]] && die "--engine goes under a name, not in the defaults (apksim config set NAME --engine droidsim)"
     if [[ $# -gt 1 && "$2" != --* ]]; then LINES+=("$1 $2"); shift 2; else LINES+=("$1"); shift; fi
   done
@@ -33,11 +36,17 @@ case "$CMD" in
     for L in "${LINES[@]}"; do [[ "$L" != *$'\n'* ]] || die "a value cannot hold a line break"; done
     [[ "$CMD" == set ]] && : > "$F"
     printf '%s\n' "${LINES[@]}" >> "$F"; echo "saved to $F" ;;
-  show) parse "$@"; F="$(file_of "$NAME")"; [[ -r "$F" ]] || die "nothing saved at $F"; cat "$F" ;;
-  path) parse "$@"; file_of "$NAME" ;;
-  rm) parse "$@"; F="$(file_of "$NAME")"; [[ -e "$F" ]] || die "nothing saved at $F"; rm -f "$F"; echo "removed $F" ;;
+  show|path|rm)
+    # An omitted name selects the defaults. An explicit empty argument must not do so.
+    [[ $# -eq 0 || ( $# -eq 1 && -n "$1" && "$1" != -* ) ]] || die "usage: apksim config $CMD [NAME]"
+    F="$(file_of "${1-}")"
+    case "$CMD" in
+      show) [[ -r "$F" ]] || die "nothing saved at $F"; cat "$F" ;;
+      path) echo "$F" ;;
+      rm) [[ -e "$F" ]] || die "nothing saved at $F"; rm -f "$F"; echo "removed $F" ;;
+    esac ;;
   list)
     [[ -r "$DIR/defaults.conf" ]] && echo "defaults"
     for F in "$DIR"/configs/*.conf; do [[ -e "$F" ]] && { B="${F##*/}"; echo "${B%.conf}"; }; done; exit 0 ;;
-  *) die "usage: apksim config set|add|show|rm|path [NAME] [OPTION...], apksim config list" ;;
+  *) die "usage: apksim config set|add [NAME] OPTION..., apksim config show|rm|path [NAME], apksim config list" ;;
 esac

@@ -13,3 +13,6 @@ AGENTS.local.md
 dist/
 __pycache__/
 *.pyc
+
+# Windows wrapper test output
+/out/

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Back (manifest-fixture-check.sh): the activity ResourceBack names this bool as its enableOnBackInvokedCallback, and
+     the value depends on the device's API level: false below 34, true from it. A resource-valued attribute is resolved
+     for the device's configuration, not the default one (AppInfo's Resources, ManifestProperties). -->
+<resources>
+    <bool name="back_opt">false</bool>
+</resources>

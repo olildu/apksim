@@ -2,7 +2,9 @@
 """Checks crawl.py's data comparison without an app (docs/crawl.md): a SQLite database is its tables' content, not its
 files (a changed -wal or a Room bookkeeping row is no change; a row in a user table is, and names the table), a file that
 is not a database is None, and --data-ignore patterns match a file, a file#table or a file#key."""
-import os, shutil, sqlite3, sys, tempfile, types
+import os, shutil, sqlite3, sys, tempfile, threading, types
+from contextlib import closing
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import crawl
@@ -106,9 +108,130 @@ with tempfile.TemporaryDirectory(prefix="crawl-data-check-") as d:
         assert crawl.sqlite_tables(clone_p) == crawl.sqlite_tables_read(clone_p)
     finally:
         cc.close()
+    # Equal names, sizes and first pages do not identify a database, even after copying a prepared slot.
+    def slot(name):
+        folder = os.path.join(d, name)
+        os.mkdir(folder)
+        return os.path.join(folder, "x.db")
+
+    left, right, same = slot("left"), slot("right"), slot("same")
+    for path, value in ((left, 10), (right, 20)):
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(f"pragma page_size=4096; create table t(x); insert into t values({value})")
+    with open(left, "rb") as f, open(right, "rb") as g:
+        assert f.read(4096) == g.read(4096) and f.read() != g.read()
+    shutil.copyfile(left, same)
+    a, b = crawl.sqlite_tables_read(left), crawl.sqlite_tables_read(right)
+    assert a != b and crawl.sqlite_tables(left) == a
+    with patch.object(crawl, "_sqlite_hash_table", side_effect=AssertionError("rescanned a true clone")):
+        assert crawl.sqlite_tables(same) == a
+    assert crawl.sqlite_tables(right) == b, "different slot with the same first page"
+    old = os.stat(left)
+    os.utime(right, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(right, left)
+    assert crawl.sqlite_tables(left) == b, "replacement with preserved size and mtime"
+
+    # An incremental BLOB write can touch only an overflow page. A checkpoint then changes only the
+    # main file's tail. Both states must cause the same replay decision as a full read.
+    path = slot("blob")
+    probe = types.SimpleNamespace(ctx={"lock": threading.Lock(), "data_ignore": ["<permission>"]},
+                                  slot_dirs=lambda: [os.path.dirname(path)])
+    probe.data_state = crawl.Instance.data_state.__get__(probe)
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""pragma page_size=4096; pragma journal_mode=wal;
+                            create table t(x blob); insert into t values(zeroblob(16384));
+                            pragma wal_checkpoint(truncate);""")
+        probe.baseline = probe.data_state()
+        if hasattr(db, "blobopen"):  # Python 3.11+
+            with db.blobopen("t", "x", 1) as blob:
+                blob.seek(12000)
+                blob.write(b"X")
+        else:
+            db.execute("update t set x=?", (bytes(12000) + b"X" + bytes(4383),))
+        db.commit()
+        edited = crawl.sqlite_tables_read(path)
+        assert edited != probe.baseline["x.db"]
+        for phase in ("overflow WAL", "checkpoint"):
+            if phase == "checkpoint":
+                assert db.execute("pragma wal_checkpoint(truncate)").fetchone()[0] == 0
+            probe._cached_data_state = None
+            assert crawl.Instance.changed_files(probe) == ["x.db#t"], phase
+            assert crawl.sqlite_tables(path) == edited == crawl.sqlite_tables_read(path), phase
+
+    def scans(path):
+        expected = crawl.sqlite_tables_read(path)
+        assert isinstance(expected, dict)
+        with patch.object(crawl, "_sqlite_hash_table", wraps=crawl._sqlite_hash_table) as hashed:
+            assert crawl.sqlite_tables(path) == expected
+        return [call[0][1] for call in hashed.call_args_list]
+
+    # A finished rollback journal permits path hits only. Even an all-zero prefix can be a pending write.
+    for mode in ("truncate", "persist"):
+        path = slot(mode)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(f"pragma journal_mode={mode}; create table t(x); insert into t values(1)")
+        journal = path + "-journal"
+        assert os.path.exists(journal) and (os.path.getsize(journal) == 0) == (mode == "truncate")
+        with patch.object(crawl, "_SQLITE_BASE_CACHE", {}):
+            assert scans(path) == ["t"] and scans(path) == [], mode
+            assert not crawl._SQLITE_BASE_CACHE
+            os.replace(journal, journal + ".old")
+            shutil.copy2(journal + ".old", journal)
+            assert scans(path) == ["t"], "replaced journal"
+            for header in (bytes(12), bytes(12) + b"pending" + bytes(493)):
+                with open(journal, "wb") as f:
+                    f.write(header)
+                assert scans(path) == scans(path) == ["t"], "ambiguous journal"
+            assert not crawl._SQLITE_BASE_CACHE
+
+    # An index entry and sqlite_sequence belong to known trees. Neither requires a scan of unrelated rows.
+    for kind, columns in (("indexed", "k text primary key"),
+                          ("auto", "id integer primary key autoincrement, k text unique")):
+        path = slot(kind)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(f"""pragma journal_mode=wal; create table untouched(x);
+                                create table t({columns}); pragma wal_checkpoint(truncate);""")
+            assert scans(path) == ["t", "untouched"]
+            db.execute("insert into t(k) values('a')")
+            db.commit()
+            assert scans(path) == ["t"], kind
+
+    # A file swapped between digest and SQL must not publish the replacement's rows under the original digest.
+    victim = slot("swap")
+    shutil.copyfile(same, victim)
+    read = crawl.sqlite_tables_read
+
+    def swap_before_read(path, with_roots=False):
+        if with_roots:
+            os.replace(left, path)
+        return read(path, with_roots)
+
+    with patch.object(crawl, "_SQLITE_BASE_CACHE", {}), patch.object(crawl, "_SQLITE_CACHE", {}):
+        with patch.object(crawl, "sqlite_tables_read", swap_before_read):
+            assert crawl.sqlite_tables(victim) == b
+        assert not crawl._SQLITE_BASE_CACHE and not crawl._SQLITE_CACHE
+        assert crawl.sqlite_tables(same) == read(same) == a
+
+    # A stat or WAL reader failure must not turn edited rows into a reusable clean base.
+    path = slot("fault")
+
+    def fail_wal(name, *args, **kwargs):
+        if name == path + "-wal":
+            raise PermissionError(name)
+        return original(name, *args, **kwargs)
+
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""pragma journal_mode=wal; create table t(x); pragma wal_checkpoint(truncate);
+                            insert into t values(42);""")
+        for attr, original in (("_stat_key", crawl._stat_key), ("open", open)):
+            with patch.object(crawl, "_SQLITE_BASE_CACHE", {}), patch.object(crawl, "_SQLITE_CACHE", {}):
+                with patch.object(crawl, attr, fail_wal, create=True):
+                    assert scans(path) == ["t"]
+                assert not crawl._SQLITE_BASE_CACHE
+                assert crawl.sqlite_tables(path) == read(path)
+
     # Background startup-sync tables rewritten on >=3 distinct fresh launches at shallow depth stop triggering relaunches,
     # while tables only mutated by explicit user actions (never during shallow navigation) keep triggering relaunches.
-    import threading
     s_ctx = {"lock": threading.Lock(), "first_values": {}, "nav_values": {}, "startup_writes": {}}
     base = {"databases/app.db": {"sync_cache": "v0", "user_items": "u0"}}
     fake_now = {"databases/app.db": {"sync_cache": "v1", "user_items": "u0"}}

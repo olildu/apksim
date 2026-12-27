@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Keyboard fixture (scripts/check-soft-keyboard.py), built by build.sh beside it. An EditText, and two buttons: one reads
+     the IME's visible insets, the other hides the keyboard through both APIs an app has (InputMethodManager and
+     WindowInsetsController) and reads them again 700 ms later. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.apksim.keyboardfixture">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <application android:label="keyboard fixture">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

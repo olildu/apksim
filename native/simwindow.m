@@ -138,13 +138,14 @@ enum {
   TAG_NETWORK_LOSSY, TAG_STATUS_BAR, TAG_NAV_BAR, TAG_SAVE_REPLAY, TAG_CAMERA_OFF, TAG_CAMERA_PATTERN, TAG_CAMERA_IMAGE,
   TAG_SCREENSHOT_SKIN, TAG_DEVICE_PIXEL_FOLD, TAG_FOLD, TAG_WIFI, TAG_CELLULAR, TAG_DEVICE_GALAXY_S25,
   TAG_DEVICE_GALAXY_S25_PLUS, TAG_DEVICE_GALAXY_S25_ULTRA, TAG_DEVICE_GALAXY_A56, TAG_DEVICE_GALAXY_Z_FOLD7,
-  TAG_DEVICE_GALAXY_Z_FLIP7, TAG_DEVICE_GALAXY_Z_TRIFOLD,
+  TAG_DEVICE_GALAXY_Z_FLIP7, TAG_DEVICE_GALAXY_Z_TRIFOLD, TAG_SHOW_TAPS,
   // Device > Skin: None, then one item per stored skin (SimWindow.TAG_SKIN_FIRST).
   TAG_SKIN_FIRST = 200,
 };
 static NSMenu *skinMenu;
 static BOOL keyboardHit(NSPoint p);  // the software keyboard, below
 static void buildKeyboard(void);
+static int keyboardPx;
 static CALayer *bannerLayer;  // heads-up notification, below
 static NSString *pendingText;
 static NSMutableDictionary<NSNumber *, NSMenuItem *> *menuItems;
@@ -456,6 +457,7 @@ static void buildMenus(NSMenu *bar) {
   addItem(debug, @"Simulate Memory Warning", TAG_MEMORY, @"m", cmd | shift);
   [debug addItem:[NSMenuItem separatorItem]];
   addItem(debug, @"Show Layout Bounds", TAG_LAYOUT_BOUNDS, nil, 0);
+  addItem(debug, @"Show Taps", TAG_SHOW_TAPS, nil, 0);
   addItem(debug, @"Accessibility Audit", TAG_A11Y_AUDIT, nil, 0);
 }
 
@@ -741,6 +743,58 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeCursor(JNIEnv *env, jclas
         fade.duration = 0.5;
         [dot addAnimation:fade forKey:@"release"];
       }
+    }
+    [CATransaction commit];
+  });
+}
+
+// Show taps (TapSpots): one spot per finger (TapSpots.FINGERS), above the screen like the cursor and never in the IOSurface, so screenshots
+// and recordings keep only the app's pixels. Phase 0 puts finger `pointer`'s spot at x, y (device pixels) while it
+// touches, 1 fades it out on release (at x, y unless NaN), 2 hides them all at once (the option turned off).
+JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeTapSpot(JNIEnv *env, jclass c, jint pointer, jfloat x, jfloat y,
+                                                               jint phase, jfloat radius) {
+  onMain(^{
+    enum { FINGERS = 10 };
+    static CALayer *spots[FINGERS];
+    if (!frameLayer || pointer < 0 || pointer >= FINGERS) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (phase == 2) {
+      for (int i = 0; i < FINGERS; i++) {
+        [spots[i] removeAllAnimations];
+        spots[i].hidden = YES;
+      }
+      [CATransaction commit];
+      return;
+    }
+    CALayer *spot = spots[pointer];
+    if (!spot) {
+      // A translucent white disc with a grey rim, as a device draws it: visible on light and dark screens alike.
+      spot = spots[pointer] = [CALayer layer];
+      spot.backgroundColor = [NSColor colorWithWhite:1 alpha:0.5].CGColor;
+      spot.borderColor = [NSColor colorWithWhite:0.25 alpha:0.55].CGColor;
+      spot.borderWidth = 1.5;
+      spot.zPosition = 31;  // over the cursor's 30
+      spot.hidden = YES;
+      [frameLayer addSublayer:spot];
+    }
+    if (phase == 1 && spot.hidden) {
+      [CATransaction commit];
+      return;
+    }
+    [spot removeAllAnimations];
+    CGFloat r = radius / deviceScale;
+    spot.bounds = CGRectMake(0, 0, r * 2, r * 2);
+    spot.cornerRadius = r;
+    if (!isnan(x) && !isnan(y)) spot.position = CGPointMake(x / deviceScale, y / deviceScale);
+    spot.hidden = NO;
+    spot.opacity = phase == 0 ? 1 : 0;
+    if (phase == 1) {
+      CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+      fade.fromValue = @1;
+      fade.toValue = @0;
+      fade.duration = 0.15;
+      [spot addAnimation:fade forKey:@"release"];
     }
     [CATransaction commit];
   });
@@ -1099,14 +1153,20 @@ static void updateClock(void) {
   clockLayer.string = [f stringFromDate:[NSDate date]];
 }
 
+static void styleNavigation(void) {
+  // While the IME is up the bar is over the dark keyboard, whatever the app's own background was.
+  BOOL dark = darkHandle && !keyboardPx;
+  handleLayer.backgroundColor = (dark ? [NSColor colorWithWhite:0 alpha:0.75] : [NSColor colorWithWhite:1 alpha:0.85]).CGColor;
+  for (int i = 0; i < 3; i++)
+    navButtons[i].strokeColor = (dark ? [NSColor colorWithWhite:0.1 alpha:0.85] : [NSColor colorWithWhite:1 alpha:0.9]).CGColor;
+}
+
 static void styleBars(void) {
   NSColor *fg = darkStatusIcons ? [NSColor colorWithWhite:0.1 alpha:1] : [NSColor whiteColor];
   clockLayer.foregroundColor = fg.CGColor;
   wifiLayer.contents = (__bridge id)symbol(@"wifi", fg, 10);
   batteryLayer.contents = (__bridge id)symbol(@"battery.100percent", fg, 11);
-  handleLayer.backgroundColor = (darkHandle ? [NSColor colorWithWhite:0 alpha:0.75] : [NSColor colorWithWhite:1 alpha:0.85]).CGColor;
-  for (int i = 0; i < 3; i++)
-    navButtons[i].strokeColor = (darkHandle ? [NSColor colorWithWhite:0.1 alpha:0.85] : [NSColor colorWithWhite:1 alpha:0.9]).CGColor;
+  styleNavigation();
 }
 
 // statusPx/navPx: the bars' heights in device pixels (0 = not drawn). Icons dark when the app asked for light bars.
@@ -1168,7 +1228,9 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetSystemBars(JNIEnv *env
         || clockLayer.frame.origin.x != clockLeft || batteryLayer.frame.origin.x != batteryLeft) {
       barsButtons = navButtonsMode;
       barsStatus = sh;
+      BOOL resizeKeyboard = keyboardPx && barsNav != nh;
       barsNav = nh;
+      if (resizeKeyboard) buildKeyboard();
       barsW = W;
       barsH = H;
       barsLayer.frame = frameLayer.bounds;
@@ -1181,7 +1243,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetSystemBars(JNIEnv *env
       handleLayer.hidden = nh == 0 || buttons;
       handleLayer.frame = CGRectMake((W - 108) / 2, H - nh / 2 - 2, 108, 4);
       for (int i = 0; i < 3; i++) {
-        navButtons[i].hidden = !buttons;
+        navButtons[i].hidden = nh == 0 || !buttons;
         CGFloat s = 24;
         navButtons[i].frame = CGRectMake(W * (0.3 + 0.2 * i) - s / 2, H - nh / 2 - s / 2, s, s);
         CGPathRef path = navButtonPath(i, s);
@@ -2055,7 +2117,6 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeClick(JNIEnv *env, jclass
 // Drawn over the app like an IME window; the app already has the IME insets (SoftKeyboard.java). A click on a key
 // posts the character (or Delete/Enter) as the hardware keyboard would.
 static CALayer *keyboardLayer;
-static int keyboardPx;
 static BOOL keyboardShift, keyboardSymbols;
 typedef struct { CGRect r; unichar ch; int code; } Key;  // code: 0 char, 1 shift, 2 delete, 3 enter, 4 symbols
 static Key keys[64];
@@ -2073,11 +2134,12 @@ static void buildKeyboard(void) {
   keyboardLayer = [CALayer layer];
   keyboardLayer.frame = CGRectMake(0, H - kh, W, kh);
   keyboardLayer.backgroundColor = [NSColor colorWithWhite:0.17 alpha:1].CGColor;
-  keyboardLayer.zPosition = 25;
-  [frameLayer addSublayer:keyboardLayer];
+  keyboardLayer.zPosition = 9;  // the system bars draw over it
+  if (barsLayer) [frameLayer insertSublayer:keyboardLayer below:barsLayer];
+  else [frameLayer addSublayer:keyboardLayer];
   NSArray<NSString *> *rows = keyboardSymbols ? @[ @"1234567890", @"@#$%&-+()/", @"*\"':;!?", @"" ]
                                               : @[ @"qwertyuiop", @"asdfghjkl", @"zxcvbnm", @"" ];
-  CGFloat bottomInset = 48 / deviceScale;  // the gesture bar stays under the keyboard
+  CGFloat bottomInset = barsLayer ? MAX(0, barsNav) : 0;
   CGFloat rowH = (kh - bottomInset - 8) / 4, gap = 5, kw = (W - gap * 11) / 10;
   for (int r = 0; r < 4; r++) {
     NSString *row = rows[r];
@@ -2128,7 +2190,8 @@ static void buildKeyboard(void) {
 
 // From mouseDown: true if the click was on the keyboard (a key typed, or the gap between keys).
 static BOOL keyboardHit(NSPoint p) {
-  if (!keyboardLayer || p.y < CGRectGetMinY(keyboardLayer.frame)) return NO;
+  if (!keyboardLayer || p.y < CGRectGetMinY(keyboardLayer.frame)
+      || (barsLayer && barsButtons && p.y >= CGRectGetMaxY(keyboardLayer.frame) - barsNav)) return NO;
   for (int i = 0; i < keyCount; i++) {
     if (!CGRectContainsPoint(keys[i].r, p)) continue;
     switch (keys[i].code) {
@@ -2154,6 +2217,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeShowKeyboard(JNIEnv *env,
     keyboardPx = px;
     keyboardShift = keyboardSymbols = NO;
     buildKeyboard();
+    if (barsLayer) styleNavigation();
   });
 }
 

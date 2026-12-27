@@ -35,7 +35,9 @@ scripts/coverage.py cov --mapping mapping.txt --out report                      
 - `coverage.py` adds the files up. Shards, isolated processes and reruns need no other bookkeeping: a rerun of a
   crashed process's tests writes files of its own. Counts are what the processes did (an isolated run counts startup
   code once per test), so compare *covered* methods and lines across ways of running a suite, not counts.
-  `instrument.py` removes the earlier run's `cov-*.cov` first and merges at the end.
+  Give `instrument.py` a separate, empty coverage directory. It clears [verified outputs from a completed
+  run](ci-bundles.md#reusing-output-directories) before reuse and merges at the end. For older, interrupted or
+  edited results, choose a new directory.
 - Counters are plain `int` increments shared by all threads: two threads hitting the same line at once can lose a
   count, so counts of busy lines are approximate; a covered method or line never reads 0, which is what the reports
   and the merge check rely on. Overflow at 2^31 hits per process is not handled.
@@ -132,7 +134,11 @@ python3 scripts/coverage-diff.py cov-0 cov-1 cov-2 --expect-shards 3 --diff exam
 
 ## Check and cost
 
-`scripts/coverage-check.py APP TEST` (CI: `ci-smoke.sh`, in the image): `NullBindingTest` hits `NullBindingService.onBind`,
+`scripts/coverage-check.py APP TEST [OUT]` prints the fresh `run-*` directory it creates under `OUT` (default
+`work/coverage-check`). Previous runs stay in place. With `--local DIR`, give both APKs and the output directory
+relative to that mount, without symlinks or `..`. The default also goes under the mount.
+
+In CI, `ci-smoke.sh` runs the check in the image. `NullBindingTest` hits `NullBindingService.onBind`,
 `onCreate` and line 20 and `BluetoothTest` reads 0 for them; methods nothing ran read 0 in `jacoco.xml` and `lcov.info`;
 one process, two shards and an isolated run give the same covered methods and lines; `--mapping` renames classes,
 methods and lines; `jacoco.xml` is validated against the DTD's structure (element order, attributes, counter types) and its

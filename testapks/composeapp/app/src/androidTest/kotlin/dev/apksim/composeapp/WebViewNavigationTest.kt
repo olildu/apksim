@@ -349,20 +349,27 @@ class WebViewNavigationTest {
   @Test fun aViewThatIsForgottenAnswersWhatIsOpen() {
     val restless = "<script>setInterval(() => location.href = 'myapp://' + Math.random(), 3)</script>"
     override = { _, _ -> true }
+    // Keep the views reachable until they have started asking, or an early GC collects them before WebKit sends anything.
+    val kept = ArrayList<WebView>()
     val gone = (1..5).map {
       val web = web(keep = false)
       onMain { web.put(restless) }
+      kept += web
       WeakReference(web)
     }
     waitFor("questions") { heard.count { it.startsWith("asked") } > 20 }
+    kept.clear()
     waitFor("the views to be collected", 30) {
       System.gc()
       Thread.sleep(50)
       gone.count { it.get() == null } >= 4  // the last may still be in a register or a message
     }
     quiet(500)
-    onMain { web(keep = false).put(restless) }
-    waitFor("more questions") { heard.count { it.startsWith("asked") } > 40 }
+    heard.clear()
+    val left = web(keep = false)
+    onMain { left.put("<script>setInterval(() => location.href = 'myapp://left/' + Math.random(), 3)</script>") }
+    waitFor("more questions") { heard.count { it.startsWith("asked myapp://left/") } > 20 }
+    onMain { assertTrue(left.settings.javaScriptEnabled) }
   }
 
   /** WebKit says nothing of a page that was let go and then stopped: `settle` must not wait for it for good, and the app hears an end. */
@@ -389,6 +396,8 @@ class WebViewNavigationTest {
     for ((what, change) in changes) for (i in 1..3) {
       val (scripts, hears) = change
       load(web, start)
+      // A late picture of the initial page could otherwise settle a cancelled navigation.
+      waitFor("the initial page to be drawn", 3) { settled() }
       heard.clear()
       first.set(scripts.second)
       evaluate(web, scripts.first)
@@ -631,7 +640,8 @@ class WebViewNavigationTest {
     needsSlowPages()
     onScreen { web ->
       val seconds = mapOf(TWO to "title Two", "about:blank" to null, "$TEST://page/two?ms=300" to "title /two", HANGS to null)
-      for ((to, title) in seconds) for (after in listOf(60L, 300L)) {
+      // Issue 1303: replace an allowed link even before WebKit starts its provisional load.
+      for ((to, title) in seconds) for (after in listOf(0L, 60L, 300L)) {
         load(web, start)
         heard.clear()
         evaluate(web, go(HANGS))

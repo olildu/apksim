@@ -4,6 +4,13 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Code notes
+- At the end of a Parcel, Android's `readInt()` returns 0 and leaves the position alone. OpenUDID writes an int,
+  sends a different Parcel to its service and reads the first one at its end in `onServiceConnected`. Robolectric's
+  `ShadowParcel.ByteBuffer.readValue` threw `UnreliableBehaviorError` there, ending the app during startup.
+  `patchParcelBuffer` in `scripts/relocate-libs.java` makes that one read of `failNextReadIfPastEnd` false. A write
+  or `appendFrom` now leaves the same end-of-data behaviour as reading the last item. Checks on items in the buffer
+  stay in place. `ParcelReadTest` checks both paths, the defaults, position and reread. Recheck the field at each
+  Robolectric upgrade.
 - `RemoteBinders` (binder calls across apps, docs/multi-app.md phase 4) reads and fills Robolectric's Parcel by
   reflection on private names of `ShadowParcel`: `NATIVE_BYTE_BUFFER_REGISTRY`, `ByteBuffer.data`, `dataSize` and
   `writeItem`, and `FakeEncodedItem(int, Object)` with its `sizeBytes` and `value`. Re-check them at every Robolectric
@@ -164,6 +171,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   ever shown, in a TabActivity or an AndroidX FragmentTabHost. A tab that is an activity is launched by ActivityThread,
   which needs its system context and `getSdkSandboxPackageName`. `scripts/stub-census.sh` (CI) fails on the next such class:
   it reads every registration in `SimRunner`, conditional ones too, and the framework's class hierarchy.
+- `ShadowSimDebug` subclasses `ShadowDebug` so `Debug.getNativeHeapSize()`, `getNativeHeapAllocatedSize()`, and
+  `getNativeHeapFreeSize()` all report coherent JVM `Runtime` heap byte counts (`totalMemory()`,
+  `max(0, totalMemory() - freeMemory())`, and `freeMemory()`), without loading JMX or triggering `Gaps`. Robolectric's
+  `ShadowDebug` shadowed only `getNativeHeapAllocatedSize()`, leaving the other two as unshadowed natives returning 0
+  (`DebugHeapTest`). Other `Debug` natives (`getPss`, `getRss`, `getMemoryInfo`, `getMemInfo`, binder/GPU/dmabuf
+  counters, dumps) remain unshadowed.
 - `ShadowSimNativeActivity` (issue 1144) extends `TestActivities.ShadowSimActivity` for `android.app.NativeActivity`
   (one shadow per object) and implements its framework natives (`loadNativeCode`, `getDlError`, `unloadNativeCode`
   and the `on*Native` callbacks) through `NativeActivityBridge` / `native/nativeactivity.c` (native.md). The framework's
@@ -294,6 +307,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     whatever `setFrameDelay` says: 66 fps for 118. Its DisplayEventReceiver shadow is capped at 36, and the capped
     class's methods are not found through a subclass either, so `ShadowSimDisplayEventReceiver` declares each again
     (and `nativeInit` with 37's arguments).
+  - The same shadow gives every receiver that asked its vsync. Robolectric has one next vsync for the process, and the
+    first receiver made, as a rule the main thread's, uses it up, asked or not. A Choreographer that misses the vsync it
+    asked for asks for no other, so with frames at vsyncs (running instances, `--realtime-clock`) one on another thread
+    had no frame at all: Google's Watch Face Format runtime drew one frame a second for a hand that sweeps at 15. An app
+    with such a frame loop now keeps the loop at its frame rate, as on a device: `settle` and the idle memory trim wait.
+    One that asks after a late frame may have the same vsync's time twice, as on a Wear OS 6 emulator (in 11 runs of 22).
+    Not done: until the first frame is drawn each vsync asked for moves the clock on at once (`Host`), now also for a loop
+    on another thread. `native-pace-check.py` has the pace in an instance. Checked by `ChoreographerThreadConformanceTest`.
   - `SimRunner.setUpApplicationState` turns 37's lock-free MessageQueue off (`setUseDeliQueue(false)`): it leaves
     `mMessages` empty, which `settle`, the crawler and `Host` read, so `settle` answered while a message was due.
   - `ShadowSimViewConfiguration`: the framework's own timeouts, and no permanent menu key.

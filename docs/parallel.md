@@ -351,7 +351,10 @@ to run the failed suites again: add --only e2e
 - `--xml FILE` merges the suites' XML into one `<testsuites>` with a `<testsuite>` a suite named after it; each suite's
   own goes into a folder beside it (`out/all/app.xml`), not where a CI's `out/*.xml` would count its tests twice. A
   suite that ends with no XML is one failed entry, so it cannot go unnoticed. With `--bundles DIR` each suite's
-  bundles go into `DIR/NAME`, and `DIR/index.html` lists the suites, failed ones first.
+  bundles go into `DIR/NAME`, and `DIR/index.html` lists the suites, failed ones first. Only suites that reported
+  this time get links. A rerun replaces the top page if it is still the one this runner wrote there. An older
+  page without a receipt, a copy, an edit, a linked page or a symlink at the bundle root stops the run before
+  tests start (exit 2). Use a fresh directory in those cases. With `--bundles-local`, the host path is checked.
   For an extensionless `--xml report`, individual files go in `report.suites/`. A rerun with `--only`
   replaces the merged report with just those suites. Use a new filename to keep both runs.
 - One "what bounded this run" for all the suites' processes. Exit status 1 if any suite failed, and the line to run
@@ -720,7 +723,8 @@ a startup cache for the pair of APKs is built in the background from the classes
 before it pays. The caches of the 8 pairs built last are kept (120-165 MB each): with more pairs than that in turn, it
 does not help. The processes of `--workers` use such a cache but leave no class lists to build one from: there are few of
 them, so it has little to give them. The build is a background process of its own: it takes no slot of `APKSIM_JOBS`, and
-its CPU is not in what the run says it used.
+its CPU is not in what the run says it used. If the build reruns a test, its AndroidX Test Storage files stay in
+the build's temporary directory, leaving the original test reports in place.
 
 Not done: an annotation on a test class as the opt-out, retries from the pool, and a warm process copied per test (a
 checkpoint), which would give warmth without sharing.

@@ -43,11 +43,12 @@ scripts/crawl.py APK --out DIR [--base APK2] [--start URL]... [--max-screens N] 
   `NAME-0`, else `default`) for an app whose session lives in its data: each instance (`-j N` as without it) runs on a copy of its own (an APFS clone, or a reflink), made
   again from the prepared slot at each of its launches, so replays start from the prepared data as they would from an
   emptied slot, and the prepared slot's data is never written (only its `.lock` file, to see it is not in use). The
-  copies keep its serial and ANDROID_ID (a slot's name gives them otherwise) and are removed at the end, a stop
-  included; copies a crawl killed outright left (`kTOKENI-0` and their `.device`, unused for 6 hours) are removed by the
-  next `--keep-data` walk of that app. `--keep-data` also passes `--biometrics auto` unless `--biometrics` is set after
-  `--`, so apps that unlock saved sessions or biometric-gated sections via `BiometricPrompt` stay unlocked across
-  workers and relaunches. A prepared slot in use by a running instance stops the walk. An app that stored
+  copies keep its serial and ANDROID_ID (a slot's name gives them otherwise). The walk removes its copies when it
+  ends or stops. A crash or a slot still in use can leave a copy behind. The next `--keep-data` walk of that app
+  removes unlocked copies (even unfinished ones) unused for 6 hours only when crawler markers identify the slot
+  and its `.device` folder. Older, unmarked copies stay in place.
+  `--keep-data` also passes `--biometrics auto` unless `--biometrics` is set after `--`, so apps that unlock saved
+  sessions or biometric-gated sections via `BiometricPrompt` stay unlocked across workers and relaunches. A prepared slot in use by a running instance stops the walk. An app that stored
   absolute paths into its data folder in its own files reads the prepared slot through them, from the copy.
 - Safety: a control whose label (its text, description or the text inside it) matches the skip list is never tapped and
   is shown as skipped in the graph. The default list: delete, remove, erase, clear, reset, sign out, log out, purchase,
@@ -126,7 +127,11 @@ Three ways to walk what a signed-in user sees, from least to most set-up:
 - `--keep-data`: for an app whose session lives in its data. Sign in once in a launch of your own that takes the slot
   the walk will copy (`apksim --data-slots NAME ... APK`, then `crawl.py --keep-data APK ... -- --data-slots NAME`), quit
   it, and every instance runs on a copy of that slot (above). The copies keep the slot's serial and ANDROID_ID, which a
-  server may have tied the session to.
+  server may have tied the session to. On the test app, `scripts/crawl-check.py` check 12 prepares a slot and
+  runs two workers in a temporary state folder. It checks the saved values and that the walk left the slot
+  unchanged. On failure it prints the path to a private diagnostic summary. If it cannot confirm that the
+  workers stopped, it also leaves the state folder in place and prints its path. The other checks use their
+  usual state folders. Docker and `--part walk` skip check 12.
 - Fingerprint sign-in: an app that unlocks a saved session with `BiometricPrompt` (a "sign in with fingerprint" after
   the first password sign-in) stays unlocked with `--biometrics auto` (every prompt answered with a match), which
   `--keep-data` passes unless `--biometrics` is set after `--`. Prepare the slot as above, turn fingerprint sign-in on
@@ -303,6 +308,11 @@ So each replay starts from the data the app had at its launch:
   `sqlite_sequence`; the `-wal` and `-journal` files themselves are not compared (a write-ahead log changes with a
   checkpoint or an invalidation tracker's row, which no screen shows). A database that cannot be opened is compared by
   size and date, with its `-wal` and `-journal`. `relaunch_files` then names the table that changed (`databases/app.db#events`), as it names a preference's key.
+  Copies of a prepared slot can share table hashes after the crawler checks the entire main database file.
+  A checkpoint can change that file even when its first page stays the same. When only the WAL changes, the crawler
+  reads the affected tables again, including the tables that own changed indexes. It reads all tables if it
+  cannot tell which ones changed, for example when only an overflow page of a large BLOB was written.
+  A leftover empty or cleared rollback journal allows reuse at the same unchanged path only.
 - `--data-ignore PATTERN` (repeatable) leaves out what an app writes at every action and no screen reads: a file of the slot
   (`fnmatch`, `databases/analytics.db`), a table (`databases/app.db#events`) or a preference key
   (`shared_prefs/x.xml#last_seen*`). Put there what `relaunch_files` shows a walk relaunching for.
@@ -403,7 +413,10 @@ The crawler does not decide what is affected; it is told.
 5. `--start` is not used (every screen's path has its start). The matrix must be the seed's (`combos` in its
    `crawl.json`, so the carried captures fit; a different one is refused). `--seed` with neither `--only` nor `--only-file` would walk
    nothing and is refused (leave out `--seed` to walk everything again); `--seed` with `--base` or `--base-option`, and with
-   `--sweep`, are refused. The seed may be OUT itself: its captures are moved aside first.
+   `--sweep`, are refused. A separate seed is read in place and must be outside the output folders the walk clears
+   (`screens`, `base-screens` and `diff`). When OUT itself is the seed, the walk stages its captures
+   in `OUT/.seed` until it writes the new `crawl.json`. A retry recovers staged captures. If the crawler cannot verify
+   an existing `OUT/.seed` (including staging from an older version), it stops. Save that folder elsewhere before retrying.
 
 ### Diffing against the seed (`--diff-seed`)
 
@@ -414,6 +427,12 @@ directly against the seed's `crawl.json` and `screens/` without re-walking the b
   when structure changed), diffed semantically on `title`, visible `texts` (clock ticks excluded) and `controls`
   (`ui_diff` in `crawl.json` and shown in `report.html`), and pixel-diffed against the seed's captures using the same
   renderer recorded in the seed (`"snapshot"` in `crawl.json`).
+- If a selected path reaches another seed screen, the walk compares the text it read there. The screen's own
+  successful read takes precedence when both paths reach it. If the app ends before any path reads the screen,
+  the `flaky` entry retains the seed's text and the walk skips the text comparison. If control discovery fails,
+  the walk still compares any text it read and skips the controls. A later capture can still show a pixel change.
+  When a read fails and no difference is established, the pair and its event say `unknown` and give the reason
+  in `why`. A crash or a missing capture needed for comparison still fails the run.
 - Where a difference is (issue 630). Each screen in `crawl.json` records `text_boxes` (the bounds `[l, t, r, b]` of
   each entry of `texts`, in the capture's pixels) and `size` (`[w, h]`). A `ui_diff` `texts` or `controls` entry gets a
   `bounds` object beside its lists, of the same shape: `added[i]` is the box of `added[i]` in the new build, `removed[i]`

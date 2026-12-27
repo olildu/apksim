@@ -4,7 +4,10 @@
      launch stays as it is). build.sh also builds a variant whose <application> names its process. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.apksim.manifestfixture">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
-    <application android:name=".App" android:label="manifest fixture" android:appComponentFactory=".Factory">
+    <!-- Back: the application is not opted in, and each activity says its own (Main on, the alias off: an alias has no
+         attribute of its own, it takes its target's, so the alias is on too). -->
+    <application android:name=".App" android:label="manifest fixture" android:appComponentFactory=".Factory"
+        android:enableOnBackInvokedCallback="false">
         <!-- With <meta-data> the framework hands out copies of the ApplicationInfo (issue 896). -->
         <meta-data android:name="dev.apksim.manifestfixture.flag" android:value="true" />
         <!-- <property> (API 31), one of each type, and one name on the application, an activity and its alias. -->
@@ -23,10 +26,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".Main" android:exported="false">
+        <activity android:name=".Main" android:exported="false" android:enableOnBackInvokedCallback="true">
             <property android:name="dev.apksim.manifestfixture.where" android:value="activity" />
         </activity>
-        <activity-alias android:name=".Alias" android:targetActivity=".Main" android:exported="true">
+        <activity-alias android:name=".Alias" android:targetActivity=".Main" android:exported="true"
+            android:enableOnBackInvokedCallback="false">
             <meta-data android:name="dev.apksim.manifestfixture.alias" android:value="yes" />
             <property android:name="dev.apksim.manifestfixture.where" android:value="alias" />
             <intent-filter>
@@ -34,6 +38,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <!-- Its flag is a resource: the value a device's configuration resolves (values-v34), not the default one. -->
+        <activity android:name=".ResourceBack" android:exported="false" android:enableOnBackInvokedCallback="@bool/back_opt" />
         <activity android:name=".OtherActivity" android:process=":other" android:exported="false" />
 
         <provider android:name=".TwoNames" android:exported="false"

@@ -214,6 +214,7 @@ Zooming scales the window on your Mac's display without changing the Android dev
 <div class="mac-row"><span>Simulate Memory Warning</span><span class="mac-keys"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd></span></div>
 <div class="mac-sep"></div>
 <div class="mac-row mac-row--highlight"><span>Show Layout Bounds</span><span class="mac-keys"></span></div>
+<div class="mac-row"><span>Show Taps</span><span class="mac-keys"></span></div>
 <div class="mac-row"><span>Accessibility Audit</span><span class="mac-keys"></span></div>
 </div>
 <div class="menu-preview" markdown>
@@ -222,6 +223,8 @@ Zooming scales the window on your Mac's display without changing the Android dev
 </figure>
 <div class="menu-preview-meta" markdown>
 **Show Layout Bounds** draws Android's layout and clip bounds over Views and Compose nodes. Pair with **Slow Animations** (`⌘T`) to inspect transitions frame by frame.
+
+**Show Taps** puts a spot under each finger while it touches the screen, as Developer options' "Show taps" does on a device: your clicks, two-finger gestures and scripted input alike. Apps read `show_touches` as `1` while it is on. The spots are drawn above the app, so apksim's screenshots (`shot`) and recordings and what the app receives stay unchanged; a macOS capture of the window shows them. The same switch is `debug taps on|off`, `adb shell settings put system show_touches 1` or `--setting system:show_touches=1`, and it is not kept for the next launch.
 </div>
 </div>
 </div>
@@ -268,7 +271,9 @@ Swiping in from an edge reveals hidden system bars just as on a device — trans
 <div class="sim-card-label">Prompts & alerts</div>
 **Sheets & banners**
 
-Runtime permission requests and biometric prompts appear as native sheets, and posted notifications appear as banners.
+By default, permission requests and biometric prompts appear as Mac sheets. Notifications appear as banners.
+Starting with 0.108.0, apps can open Settings for overlay access and accessibility services, and you can use
+[`--permissions screen`](devices-and-launch-options.md) to capture runtime permission dialogs in screenshots and recordings.
 </div>
 </div>
 

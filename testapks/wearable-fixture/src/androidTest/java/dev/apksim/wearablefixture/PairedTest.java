@@ -8,9 +8,13 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeNotNull;
 
 import android.content.Context;
+import android.content.Intent;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.ResultReceiver;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.wear.remote.interactions.RemoteActivityHelper;
 import com.google.android.gms.wearable.Asset;
 import com.google.android.gms.wearable.CapabilityClient;
 import com.google.android.gms.wearable.ChannelClient;
@@ -25,7 +29,10 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Queue;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -119,6 +126,79 @@ public final class PairedTest {
                 onPeer("events", "6"));
         assertEquals("watch-1 asked phone", Commands.text(await(messages.sendRequest(peer, "/rpc/echo", Commands.bytes("phone")))));
         assertEquals("phone-1 asked watch", onPeer("request", "/rpc/echo", "watch"));
+    }
+
+    /** RemoteActivityHelper: to a node by its id, both ways, and from a watch to its phone without one. */
+    @Test
+    public void activitiesOnThePeer() throws Exception {
+        onPeer("events", "0");
+        SyncService.events.clear();
+        for (String node : new String[] {peer, null}) {
+            opened(LinkActivity.openOn(context, node, "wearable-fixture://show/7?a=b c"));
+            assertEquals("LinkActivity wearable-fixture://show/7?a=b c null", onPeer("events", "1"));
+        }
+        // A scheme that an intent: URI cannot carry, and a link that an activity that is not exported matches better.
+        for (String link : new String[] {"wearable_fixture://show/7?a=b c", "wearable-fixture://both"}) {
+            opened(LinkActivity.openOn(context, peer, link));
+            assertEquals("LinkActivity " + link + " null", onPeer("events", "1"));
+        }
+        assertEquals("opened", onPeer("open", "wearable-fixture://watch"));
+        Events.await(SyncService.events, "LinkActivity wearable-fixture://watch null");
+
+        // wearable-pilot-check.sh looks for this token in the phone's log.
+        assertFails(LinkActivity.openOn(context, peer, "nobody-has-this:x?token=not-for-the-log#not-for-the-log"));
+        assertFails(LinkActivity.openOn(context, peer, "wearable-fixture-hidden:x"));
+        assertFails(LinkActivity.openOn(context, peer, "no-scheme"));
+        assertFails(LinkActivity.openOn(context, "no-such-node", "wearable-fixture://show"));
+        assertEquals("", onPeer("events", "0"));
+    }
+
+    /** The broadcast by itself, with an intent that the helper would refuse. */
+    @Test
+    public void activitiesTheHelperRefuses() throws Exception {
+        onPeer("events", "0");
+        Uri link = Uri.parse("wearable-fixture://show");
+        assertEquals(RemoteActivityHelper.RESULT_OK, broadcast(new Intent(Intent.ACTION_VIEW, link)
+                .addCategory(Intent.CATEGORY_BROWSABLE)));
+        assertEquals("LinkActivity wearable-fixture://show null", onPeer("events", "1"));
+        for (Intent refused : new Intent[] {
+                new Intent(Intent.ACTION_VIEW, link),
+                new Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_DEFAULT),
+                new Intent(Intent.ACTION_EDIT, link).addCategory(Intent.CATEGORY_BROWSABLE),
+                new Intent((String) null, link).addCategory(Intent.CATEGORY_BROWSABLE),
+                new Intent(Intent.ACTION_VIEW).addCategory(Intent.CATEGORY_BROWSABLE)}) {
+            assertEquals(refused.toString(), RemoteActivityHelper.RESULT_FAILED, broadcast(refused));
+        }
+        assertEquals("", onPeer("events", "0"));
+    }
+
+    private int broadcast(Intent intent) throws Exception {
+        CompletableFuture<Integer> code = new CompletableFuture<>();
+        context.sendBroadcast(new Intent("com.google.android.wearable.intent.action.REMOTE_INTENT")
+                .putExtra("com.google.android.wearable.intent.extra.INTENT", intent)
+                .putExtra("com.google.android.wearable.intent.extra.NODE_ID", peer)
+                .putExtra("com.google.android.wearable.intent.extra.RESULT_RECEIVER", new ResultReceiver(null) {
+                    @Override
+                    protected void onReceiveResult(int result, Bundle data) {
+                        code.complete(result);
+                    }
+                }));
+        until("the broadcast's answer", code::isDone);
+        return code.get();
+    }
+
+    private static void opened(Future<Void> link) throws Exception {
+        until("the link's answer", link::isDone);
+        link.get();
+    }
+
+    private static void assertFails(Future<Void> link) throws Exception {
+        try {
+            opened(link);
+        } catch (ExecutionException e) {
+            return;
+        }
+        throw new AssertionError("opened");
     }
 
     @Test

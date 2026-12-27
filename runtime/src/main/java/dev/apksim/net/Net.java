@@ -74,6 +74,8 @@ public final class Net {
   static volatile Conditions conditions = Conditions.ONLINE;
   /** The conditions chosen (launch profile, `network 3g`...), whatever the radios do. */
   private static volatile Conditions chosen = Conditions.ONLINE;
+  /** The conditions chosen when airplane mode (`network offline`) replaced them: what `network airplane-off` restores. */
+  private static volatile Conditions beforeAirplane = Conditions.ONLINE;
   /** Wi-Fi and mobile data are both off (dev.apksim.Radios): the app has no network, whatever was chosen. */
   private static volatile boolean radiosDown;
   static Conditions launchConditions = Conditions.ONLINE;
@@ -495,16 +497,21 @@ public final class Net {
 
   static void flushNow() {
     Recording r = saved();
-    if (r == null) return;
+    if (r != null) save(r, false);
+  }
+
+  /** A command always writes its own snapshot and gets that attempt's answer. Automatic saves need no reply. */
+  private static String save(Recording r, boolean explicit) {
     synchronized (saveLock) {
+      if (!explicit && !dirty && java.nio.file.Files.exists(r.path)) return null;
+      dirty = false;  // an exchange that arrives during the write sets it again
       try {
-        if (dirty || !java.nio.file.Files.exists(r.path)) {
-          dirty = false;
-          r.save();
-        }
+        int count = r.save();
+        return explicit ? "saved " + count + " entries to " + r.path : null;
       } catch (IOException e) {
         dirty = true;  // still unsaved: the next save (a later exchange, `network save`, the way out) tries again
         log("network record: cannot write " + r.path + ": " + e);
+        return explicit ? Answers.failed("error: cannot write " + r.path + ": " + e) : null;
       }
     }
   }
@@ -567,6 +574,18 @@ public final class Net {
     return chosen.offline();
   }
 
+  /**
+   * `network airplane-off` (cmd connectivity airplane-mode disable): ends airplane mode and nothing else. The conditions
+   * it replaced come back (a launch's --network, say); with airplane mode not on, they are left as they are.
+   */
+  static String airplaneOff() {
+    if (!airplane()) return "ok";
+    Conditions back = beforeAirplane;
+    beforeAirplane = Conditions.ONLINE;
+    setConditions(back);
+    return "network: " + conditionsDescribed();
+  }
+
   /** Called when the conditions' bandwidth changes while online (ConnectivityManager's estimates). */
   public static void onRateChange(Runnable l) {
     rateListeners.add(l);
@@ -582,6 +601,7 @@ public final class Net {
   }
 
   static void setConditions(Conditions c) {
+    if (c.offline() && !chosen.offline()) beforeAirplane = chosen;  // what airplane mode takes away, to give back
     chosen = c;
     apply(radiosDown ? Conditions.OFFLINE : c);
   }
@@ -752,6 +772,9 @@ public final class Net {
       return "network: " + describe() + (counts.isEmpty() ? "" : "; " + counts);
     }
     switch (a[1]) {
+      case "airplane-off" -> {
+        return airplaneOff();
+      }
       case "unmatched" -> {
         String r = unmatched.isEmpty() ? "no unmatched requests" : String.join("\n", unmatched);
         if (a.length > 2 && a[2].equals("clear")) unmatched.clear();
@@ -767,9 +790,7 @@ public final class Net {
         Recording r = saved();
         if (r == null) return Answers.failed("error: not recording to a file");
         drain(500);
-        dirty = true;
-        flushNow();
-        return "saved " + r.size() + " entries to " + r.path;
+        return save(r, true);
       }
       case "reconnect" -> {
         int n = reconnect();

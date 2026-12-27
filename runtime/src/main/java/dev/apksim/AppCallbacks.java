@@ -261,7 +261,7 @@ final class AppCallbacks {
      */
     private static void prepareBeforeAttach(Context context) {
       if (TestActivities.testRun() || System.getProperty("apksim.package") == null) return;
-      if (Boolean.getBoolean("apksim.logcat")) org.robolectric.shadows.ShadowLog.stream = System.err;
+      if (Boolean.getBoolean("apksim.logcat")) AdbLog.showOn(System.err);
       try {
         Host.usePersistentDataDir(context);
       } catch (Exception e) {
@@ -284,6 +284,7 @@ final class AppCallbacks {
     @Override
     public void callAttach(Context context) {
       String process = context.getApplicationInfo() == null ? null : context.getApplicationInfo().processName;
+      if (AppProcesses.on && process != null) process = AppProcesses.name(process);
       if (process != null && !"android".equals(context.getPackageName())) {
         ShadowApplication.setProcessName(process);
         org.robolectric.shadows.ShadowProcess.setProcessName(process);

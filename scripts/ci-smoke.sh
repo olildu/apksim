@@ -81,12 +81,14 @@ wait_health() {  # wait_health PORT TOKEN_FILE [MAX_TRIES=240]
   return 1
 }
 
-start_session() {  # start_session LABEL PORT: this lane's instance (NAME, PORT, ADB_PORT for the checks below)
+start_session() {  # start_session LABEL PORT [DOCKER_OPTIONS...]: this lane's instance (NAME, PORT, ADB_PORT for the checks below); SESSION_APK names the APK in $OUT (default app.apk), SESSION_JVM one -D
   NAME="$NAME-$1" PORT="$2" ADB_PORT="$(($2 + 1))"
   SESSION_LOG="$OUT/run-$1.log"
+  shift 2
   docker run -d --name "$NAME" --platform "$PLATFORM" -p "127.0.0.1:$PORT:$PORT" -p "127.0.0.1:$ADB_PORT:$ADB_PORT" \
-    -v "$OUT:/work" "$IMAGE" --control "$PORT" --adb "$ADB_PORT" --control-bind 0.0.0.0 \
-    --timezone America/New_York --sensor light=75 --jvm -Dapksim.caretBlink=true app.apk >/dev/null
+    "$@" -v "$OUT:/work" "$IMAGE" --control "$PORT" --adb "$ADB_PORT" --control-bind 0.0.0.0 \
+    --timezone America/New_York --sensor light=75 --jvm -Dapksim.caretBlink=true ${SESSION_JVM:+--jvm "$SESSION_JVM"} \
+    "${SESSION_APK:-app.apk}" >/dev/null
   trap 'docker logs "$NAME" > "$SESSION_LOG" 2>&1 || true; docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
   # Docker's port proxy accepts before the app listens, so wait for an answer rather than a connection.
   wait_ping "$PORT" || { echo "the app never answered on the control channel" >&2; exit 1; }
@@ -201,8 +203,12 @@ app_split_and_overlay() {
 app_manifest_and_late() {
   # What installing gives an app with everything in its manifest (testapks/manifest-fixture).
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/manifest-fixture-check.sh"
-  # --locale and -Dapksim.locale are in effect in the Application's onCreate (testapks/locale-fixture).
-  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/check-launch-locale.sh"
+  # --locale and -Dapksim.locale are in effect in the Application's onCreate (testapks/locale-fixture). The app's own locale
+  # lives in its data slot, which must outlive each --rm container: the data folder is mounted from OUT for these cases only.
+  mkdir -p "$OUT/locale-data"
+  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work -v $OUT/locale-data:/opt/apksim/work/cache/data $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/check-launch-locale.sh"
+  # Activities' results and the focus of a window under a dialog that a stopped activity posted (testapks/result-fixture).
+  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/check-activity-results.py"
   # A minified app's enum has its primary constructor for kotlin-reflect (testapks/kotlin-reflect-fixture; issue 1162).
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -v $OUT:/work $IMAGE" OUTDIR="$OUT" "$ROOT/scripts/kotlin-reflect-check.sh"
   # A main thread slow to name the APK (here held on the APK cache's lock) must not leave the app without its manifest:
@@ -223,7 +229,15 @@ app_native_activity() {
   APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -e APKSIM_STANDBY=0 -v $OUT:/work $IMAGE" OUTDIR="$OUT" \
     python3 "$ROOT/scripts/nativeactivity-check.py"
 }
-run_lanes "first::app_first_checks" "splits::app_split_and_overlay" "manifest::app_manifest_and_late" "replaced::app_replaced_class" "nativeactivity::app_native_activity"
+app_key_back() {
+  # `key BACK` closes a place's page in the test app, which takes Back through predictive back (scripts/key-back-check.sh);
+  # the back fixture checks Back with an open dropdown, an opted-in preview and the soft keyboard (scripts/back-fixture-check.sh).
+  APKSIM="docker run --rm --platform $PLATFORM -p 127.0.0.1:7490:7490 -v $OUT:/work $IMAGE" OUTDIR="$OUT" \
+    "$ROOT/scripts/key-back-check.sh" "$APK" 7490
+  APKSIM="docker run --rm --platform $PLATFORM -e APKSIM_LOGCAT=1 -p 127.0.0.1:7491:7491 -v $OUT:/work $IMAGE" OUTDIR="$OUT" \
+    "$ROOT/scripts/back-fixture-check.sh" 7491
+}
+run_lanes "first::app_first_checks" "splits::app_split_and_overlay" "manifest::app_manifest_and_late" "replaced::app_replaced_class" "nativeactivity::app_native_activity" "back::app_key_back"
 
 # The checks of a running instance, in sessions side by side: each a lane with an instance of its own, driven over its
 # control channel. They mostly wait (for an animation, a timeout, a second of sensor events), so one after another they
@@ -231,12 +245,14 @@ run_lanes "first::app_first_checks" "splits::app_split_and_overlay" "manifest::a
 # ends with `session_gaps`. A new check goes into the session whose subject it fits, or the shortest; one that compares times
 # or counts pictures goes into `timing`, which has the machine to itself.
 app_session_inspect() {
-start_session inspect 7420
+start_session inspect 7420 -v "$ROOT/scripts/xvfb-check.sh:/usr/local/bin/Xvfb:ro"
 python3 "$ROOT/scripts/gpu-check.py" "$PORT"
 python3 "$ROOT/scripts/agent-controls-check.py" "$PORT"
 # The `ui` inspection (docs/ui-inspection.md): the tree of views and Compose layout nodes, XML provenance, ids, `since`,
 # the hit test, node details, composables' names and call sites, recomposition counts, on apksim://inspect.
 python3 "$ROOT/scripts/ui-inspect-check.py" "$PORT" --file /work/ui-tree.json "$OUT/ui-tree.json"
+bad_ids="$(docker logs "$NAME" 2>&1 | grep -E 'Invalid ID 0x|No package ID ff' | grep -v 'Invalid ID 0x00000000\.' || true)"
+[[ -z "$bad_ids" ]] || { echo "non-resource view ids logged resource lookup errors:" >&2; echo "$bad_ids" | head -10 >&2; exit 1; }
 drive 'settle 10000 100' >/dev/null
 
 trip() { drive nodes | grep -oE 'text="(Italian|Roman) vacation"' | head -1; }
@@ -291,6 +307,40 @@ gap="$(sed -n 's/^wait until text=Offset 256 .* -> ok \([0-9]*\).*/\1/p' <<<"$ro
 [[ "$(drive 'rotary 1 1000 60000')" == *'-> error: rotary: '* ]] || { echo "a rotary that takes hours was not refused" >&2; exit 1; }
 (( gap >= 400 )) || { echo "two crown turns 700 ms apart came within $gap ms: $rotary" >&2; exit 1; }
 drive 'back' 'wait 800' >/dev/null
+# WebView pages on Linux (WebKitGTK + private Xvfb): apksim://webview renders its page, runs JS and @JavascriptInterface,
+# and draws the expected corner and centre colours into screenshots after settle.
+wv_settled="$(drive 'open apksim://webview' 'settle 20000' 'shot /work/webview.png')"
+wv_nodes="$(drive nodes)"
+# The private server failed once, then wrote its whole reply. Include diagnostics in the CI log on failure.
+docker logs "$NAME" > "$SESSION_LOG" 2>&1
+grep -Fq 'Xvfb stderr: injected Xvfb startup failure' "$SESSION_LOG" && ! grep -Fq 'Xvfb stdout probe' "$SESSION_LOG" \
+  && docker exec "$NAME" test -f /tmp/xvfb-reply-complete \
+  || { tail -60 "$SESSION_LOG" >&2; exit 1; }
+drive 'back' 'wait 500' >/dev/null
+python3 - "$ROOT" "$OUT/webview.png" "$wv_settled" "$wv_nodes" <<'EOF'
+import re, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+from png_pixels import read_png
+shot, settled, nodes = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+assert "settled in" in settled, f"webview did not settle: {settled}"
+lines = [t for t in re.findall(r'text="((?:[^"\\]|\\.)*)"', nodes) if re.match(r'(?:page|title|bridge|evaluate): ', t)]
+want = ["page: started finished", "title: apksim WebView, progress 100", 'bridge: \\"answered 3\\"']
+assert lines[:3] == want, f"webview callbacks: {lines}"
+m = re.search(r"evaluate: \[(\d+),(\d+),(\d+)", lines[3] if len(lines) > 3 else "")
+assert m, f"webview evaluate: {lines}"
+pw, ph, density = map(int, m.groups())
+top = max(int(b) for b, _ in re.findall(r"\[\d+,\d+,\d+,(\d+)\][^;]*?text=\"([a-z]+):", nodes))
+w, h, px = read_png(shot)
+inset, bottom = 20 * density, top + ph * density
+assert bottom <= h, f"webview bounds {(top, bottom, h)}"
+points = {"tl": (inset, top + inset), "tr": (w - inset, top + inset), "bl": (inset, bottom - inset),
+          "br": (w - inset, bottom - inset), "mid": (w // 2, (top + bottom) // 2)}
+colours = {"tl": (255, 0, 0), "tr": (0, 0, 255), "bl": (255, 255, 0), "br": (255, 0, 255), "mid": (0, 204, 0)}
+seen = {k: px(*p)[:3] for k, p in points.items()}
+assert all(max(abs(a - b) for a, b in zip(seen[k], c)) <= 16 for k, c in colours.items()), f"webview pixels: {seen}"
+print(f"WebView screen: ok ({pw}x{ph} CSS px)")
+EOF
 session_gaps
 }
 
@@ -662,7 +712,7 @@ session_gaps
 }
 
 app_session_settle() {
-start_session settle 7430
+SESSION_JVM=-Dapksim.picker=screen start_session settle 7430  # the picker's on-screen form, for the picker checks below
 # A focused EditText's caret blink (Editor$Blink, every 500 ms) is not pending work either (issue 479). Headless
 # carets are steady unless asked, so this instance runs with -Dapksim.caretBlink=true: without it there is no blink.
 said="$(drive 'open apksim://edittext' 'wait 1500' 'settle 5000 300' | tail -1)"
@@ -674,6 +724,9 @@ f0="$(blinkframes)"; drive 'wait 2000' >/dev/null; f1="$(blinkframes)"
 echo "Caret blink: $((f1 - f0)) frames in 2 s"
 (( f1 - f0 >= 2 )) || { echo "a focused EditText's caret did not blink under -Dapksim.caretBlink=true" >&2; exit 1; }
 drive 'back' >/dev/null  # leave the screen: the checks below expect the one under it
+# A HandlerThread's 5 ms timer keeps its pace while the screen is still: Host's idle sleep looked at the main queue only.
+python3 "$ROOT/scripts/timer-check.py" "$PORT" --looper-only
+drive 'back' >/dev/null
 # An indeterminate ProgressBar turns for as long as it is shown (ShadowUiThreadVectorAnimations): settle must not
 # answer, and must name it. Its render-thread animator stopped after ~250 ms, and settle said settled.
 drive 'open apksim://idle-zoo?on=progress' 'wait 1500' 'settle 1500 300' | tail -1 | grep -q 'not settled.*spinning ProgressBar' \
@@ -773,6 +826,41 @@ drive 'tap-text Open doc' 'wait 500' 'pick cancel' 'wait 800' nodes \
 drive 'tap-text Open doc' 'wait 500' recreate 'wait 800' 'pick /work/sample-doc.txt' 'wait 800' nodes \
   | grep -q 'text="doc: #1 sample-doc.txt (19 bytes) = apksim-doc-bytes-42"' \
   || { echo "a picker's answer did not reach the activity that was recreated while it waited" >&2; exit 1; }
+# The on-screen picker (-Dapksim.picker=screen, this session's): it stays up over the activity recreated while it waits
+# (ActivityResults.tick moves it), and a cancel closes it and answers the request.
+drive 'tap-text Open doc' 'wait 800' >/dev/null
+drive nodes | grep -qE 'text="(Photos|Fotos)"' \
+  || { echo "the on-screen picker did not open for ACTION_OPEN_DOCUMENT" >&2; exit 1; }
+drive recreate 'wait 1200' >/dev/null
+drive nodes | grep -qE 'text="(Photos|Fotos)"' \
+  || { echo "the on-screen picker did not follow the activity recreated while it waited" >&2; exit 1; }
+drive 'pick cancel' 'wait 1000' >/dev/null
+if drive nodes | grep -qE 'text="(Photos|Fotos)"'; then echo "pick cancel did not close the on-screen picker" >&2; exit 1; fi
+drive nodes | grep -qE 'text="doc: #[0-9]+ cancelled"' \
+  || { echo "a cancelled on-screen picker did not answer its request" >&2; exit 1; }
+# The on-screen picker over an activity that goes away: a process death, then a restart. The picker's window goes with the
+# activity, and dismissing a window that is gone threw (PickerScreen.take, found in issue 1 of the review). The app lives
+# on, the picker is gone, and the next picker opens.
+on_picker_open() { drive 'tap 515 1690' 'wait 800' 'tap-text Open doc' 'wait 800' nodes | grep -qE 'text="(Photos|Fotos)"'; }
+on_picker_open || { echo "the on-screen picker did not open before process-death" >&2; exit 1; }
+drive 'process-death' 'wait 1500' >/dev/null
+drive ping | grep -q 'pong' || { echo "process-death with the on-screen picker open ended the app" >&2; exit 1; }
+if drive nodes | grep -qE 'text="(Photos|Fotos)"'; then echo "the on-screen picker stayed up after process-death" >&2; exit 1; fi
+on_picker_open || { echo "no on-screen picker after process-death" >&2; exit 1; }
+drive 'restart' 'wait 1500' >/dev/null
+drive ping | grep -q 'pong' || { echo "restart with the on-screen picker open ended the app" >&2; exit 1; }
+if drive nodes | grep -qE 'text="(Photos|Fotos)"'; then echo "the on-screen picker stayed up after restart" >&2; exit 1; fi
+on_picker_open || { echo "no on-screen picker after restart" >&2; exit 1; }
+# Home with the on-screen picker open, a cancel while away, then resume: the cancelled dialog's window must not come back on
+# top (DocumentChooser.close removes the window of a dialog that no longer reports itself shown, found in the review).
+on_picker_open || { echo "the on-screen picker did not open before home" >&2; exit 1; }
+drive 'home' 'wait 800' 'pick cancel' 'wait 800' resume 'wait 1500' >/dev/null
+if drive nodes | grep -qE 'text="(Photos|Fotos)"'; then echo "a picker cancelled while the app was away came back on top at resume" >&2; exit 1; fi
+drive nodes | grep -qE 'text="doc: #[0-9]+ cancelled"' \
+  || { echo "a picker cancelled while the app was away did not answer its request" >&2; exit 1; }
+drive 'pick cancel' 'wait 800' >/dev/null
+# Back on the on-screen picker closes it and answers its request, and its thumbnails are released (PickerScreen.release).
+python3 "$ROOT/scripts/check-picker-back.py" "$PORT" || { echo "Back on the on-screen picker failed its check" >&2; exit 1; }
 rm -f "$PICK_DOC"
 # So does the answer of one of the app's own activities, recreated with the one that asked it.
 drive 'tap-text Choose trip' 'wait 1000' recreate 'wait 1000' 'tap-text Alps ski trip' 'wait 1000' nodes \
@@ -836,6 +924,34 @@ drive back 'wait 1000' >/dev/null
 session_gaps
 }
 
+# The fixtures that are not the test app: each its own session (the keyboard and the locale checks need their own APK).
+app_session_fixtures() {
+  cp "$ROOT/testapks/access-fixture/access-fixture.apk" "$OUT/access-fixture.apk"
+  local access_data
+  access_data="$(mktemp -d "$OUT/access-data.XXXXXX")"
+  SESSION_APK=access-fixture.apk SESSION_JVM=-Dapksim.permissions=screen start_session special-access 7464 \
+    -v "$access_data:/opt/apksim/work/cache/data"
+  python3 "$ROOT/scripts/special-access-check.py" "$PORT"
+  drive quit >/dev/null
+  docker wait "$NAME" >/dev/null
+  docker rm "$NAME" >/dev/null
+  SESSION_APK=access-fixture.apk start_session restored 7464 -v "$access_data:/opt/apksim/work/cache/data"
+  python3 "$ROOT/scripts/special-access-check.py" "$PORT" --restored
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  # The soft keyboard (testapks/keyboard-fixture): an explicit `keyboard show` raises it, and the app's own hide takes it
+  # down for good (SoftKeyboard.tick; the show is held only until the keyboard is up).
+  cp "$ROOT/testapks/keyboard-fixture/keyboard-fixture.apk" "$OUT/keyboard-fixture.apk"
+  SESSION_APK=keyboard-fixture.apk start_session keyboard 7460
+  python3 "$ROOT/scripts/check-soft-keyboard.py" "$PORT" || { echo "the soft keyboard check failed" >&2; exit 1; }
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  # The app's own locale across a live `locale` change (DeviceControls.setAppLocale): the fixture keeps its activity up,
+  # with pt-BR set for itself (-Dlocalefixture.live=pt-BR+clear), and falls back to the device's locale once it clears it.
+  cp "$ROOT/testapks/locale-fixture/locale-fixture.apk" "$OUT/locale-fixture.apk"
+  SESSION_APK=locale-fixture.apk SESSION_JVM=-Dlocalefixture.live=pt-BR+clear start_session live-locale 7462
+  python3 "$ROOT/scripts/check-live-locale.py" "$PORT" || { echo "the live locale check failed" >&2; exit 1; }
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
+
 app_session_adb() {
 start_session adb 7432
 if [[ -n "$UISERVER" ]]; then
@@ -844,6 +960,29 @@ if [[ -n "$UISERVER" ]]; then
   python3 "$ROOT/scripts/adb-check.py" --log "$OUT/adb-check.log"
   adb disconnect "localhost:$ADB_PORT" >/dev/null 2>&1 || true
 fi
+# cmd connectivity airplane-mode (AdbShell, the path Maestro's airplane steps take): enable takes the network offline and
+# disable brings it back. Through adb when the leg has it, else through the control channel (`network offline|airplane-off`).
+airplane_check() {  # airplane_check PATH: PATH is "adb" or "control"
+  local state
+  if [[ "$1" == adb ]]; then
+    [[ "$(adb -s "localhost:$ADB_PORT" shell cmd connectivity airplane-mode)" == disabled ]] \
+      || { echo "cmd connectivity airplane-mode did not report disabled at start" >&2; exit 1; }
+    adb -s "localhost:$ADB_PORT" shell cmd connectivity airplane-mode enable >/dev/null
+    state="$(drive network)"
+    adb -s "localhost:$ADB_PORT" shell cmd connectivity airplane-mode disable >/dev/null
+  else
+    drive 'network offline' >/dev/null
+    state="$(drive network)"
+    drive 'network airplane-off' >/dev/null
+  fi
+  grep -q ', offline; ' <<< "$state" || { echo "$1: airplane mode enable did not take the network offline: $state" >&2; exit 1; }
+  state="$(drive network)"
+  grep -q ', offline; ' <<< "$state" && { echo "$1: airplane mode disable left the network offline: $state" >&2; exit 1; }
+  echo "airplane mode through $1: enable offline, disable back"
+}
+if command -v adb >/dev/null && adb connect "localhost:$ADB_PORT" 2>/dev/null | grep -q connected; then airplane_check adb
+else airplane_check control; fi
+adb disconnect "localhost:$ADB_PORT" >/dev/null 2>&1 || true
 python3 "$ROOT/scripts/perfetto-check.py" --port "$PORT" --adb-port "$ADB_PORT" --traces /work "$OUT"
 session_gaps
 # `adb install -r` of another build restarts the instance with it (issue 1143). After the gaps: the new process has
@@ -988,7 +1127,7 @@ trap 'docker rm -f "$CRASH_NAME" >/dev/null 2>&1 || true' EXIT
 crash_run() {  # crash_run LOG APKSIM_ARGS...: the exit status in $code
   local log="$1"; shift
   code=0
-  limit 300 docker run --rm --name "$CRASH_NAME" --platform "$PLATFORM" -v "$OUT:/work" "$IMAGE" --headless "$@" app.apk \
+  limit 300 docker run --rm --name "$CRASH_NAME" --platform "$PLATFORM" -v "$OUT:/work" "$IMAGE" --headless "$@" "${CRASH_APK:-app.apk}" \
     > "$OUT/$log" 2>&1 || code=$?
   docker rm -f "$CRASH_NAME" >/dev/null 2>&1 || true
 }
@@ -1009,6 +1148,21 @@ crash_run crash-library.log --activity .CrashActivity --skip-library loaderfixtu
 echo "Crash over a library that did not load: exit $code, $(grep '^\[apksim\] exit ' "$OUT/crash-library.log" || true)"
 [[ "$code" == 10 ]] && grep -q '^\[apksim\] exit 10: .*); earlier, lib/.*/libloaderfixture.so is skipped (--skip-library)$' "$OUT/crash-library.log" \
   || { echo "the exit line does not say why the library did not load" >&2; tail -40 "$OUT/crash-library.log" >&2; exit 1; }
+# The same crash of an APK whose libraries are for the other CPU only (an arm64-only build on x86_64): the exit line names the
+# ABI, and no other engine is suggested.
+case "$PLATFORM" in *amd64*) OWN_ABI=x86_64 OTHER_ABI=arm64-v8a;; *) OWN_ABI=arm64-v8a OTHER_ABI=x86_64;; esac
+python3 -I - "$APK" "$OUT/other-abi.apk" "$OTHER_ABI" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile(sys.argv[2], "w") as b:
+    for i in a.infolist():
+        if not i.filename.startswith("lib/") or i.filename.startswith(f"lib/{sys.argv[3]}/"):
+            b.writestr(i, a.read(i), compress_type=i.compress_type)
+PY
+CRASH_APK=other-abi.apk crash_run crash-abi.log --activity .CrashActivity --jvm -Ddev.apksim.testapp.crash_kind=library
+echo "Crash of an APK for $OTHER_ABI only: exit $code, $(grep '^\[apksim\] exit ' "$OUT/crash-abi.log" || true)"
+[[ "$code" == 10 ]] && grep -q "^\[apksim\] exit 10: .*lib/$OWN_ABI/libloaderfixture.so is not in the APK, which has it for $OTHER_ABI only: this computer runs $OWN_ABI " "$OUT/crash-abi.log" \
+  && ! grep -q 'another engine may run this app' "$OUT/crash-abi.log" \
+  || { echo "the exit line does not say that the APK is for another CPU" >&2; tail -40 "$OUT/crash-abi.log" >&2; exit 1; }
 # With the heap full while the handler runs: a class it needs may not load, and the process ends all the same. That takes
 # up to 20 s, a collection at each step.
 crash_run crash-memory.log --activity .CrashActivity --timeout 120 --jvm -Xmx256m --jvm -Ddev.apksim.testapp.crash_kind=memory
@@ -1024,6 +1178,9 @@ exit_run() {  # exit_run KIND STATUS LINE [APKSIM_ARGS...]
   [[ "$code" == "$2" ]] && grep -qF "[apksim] exit $2: $3" "$OUT/exit-$1.log" \
     || { echo "ExitActivity $1 did not exit $2 saying '$3'" >&2; tail -40 "$OUT/exit-$1.log" >&2; exit 1; }
 }
+# Gson reads the private fields of JDK classes: a TimeZone (sun.util.calendar) and a ZoneId (java.time). On a JVM that
+# needs those packages open to the app, or the app crashes with JsonIOException (exit 10).
+exit_run gson 5 'the app called System.exit(5) on thread'
 exit_run affinity 0 'the last activity, dev.apksim.composeapp.ExitActivity, finished (Activity.finishAffinity() from dev.apksim.composeapp.ExitActivity'
 exit_run handoff 3 'the app called System.exit(3) on thread'
 exit_run halt 4 'the app called Runtime.halt(4) on thread'
@@ -1072,7 +1229,7 @@ done
 
 run_lanes "inspect::app_session_inspect" "windows::app_session_windows" "activities::app_session_activities" \
   "system::app_session_system" "devices::app_session_devices" "settle::app_session_settle" "adb::app_session_adb" \
-  "aux::app_aux_containers" "camera::app_camera_and_webrtc" "crashes::app_crashes_and_exits"
+  "aux::app_aux_containers" "camera::app_camera_and_webrtc" "crashes::app_crashes_and_exits" "fixtures::app_session_fixtures"
 fi  # app
 
 if part minified; then
@@ -1124,11 +1281,20 @@ if [[ -f "$wear" || "${SMOKE_WEAR:-}" == required ]]; then  # CI: a lost artifac
   "$ROOT/scripts/wear-home-check.sh" "$wear" "$OUT/wear-home" "$IMAGE"
   "$ROOT/scripts/health-services-check.sh" "$wear" "$OUT/health-services" "$IMAGE"
   "$ROOT/scripts/wear-weather-check.sh" "$wear" "$OUT/wear-weather" "$IMAGE"
+  # CI's minified job puts this one beside the fixture too; in a checkout it is where Gradle left it.
+  face="$ROOT/testapks/wearapp/build/outputs/apk/watchface-debug.apk"
+  [[ -f "$face" ]] || face="$ROOT/testapks/wearapp/watchface/build/outputs/apk/debug/watchface-debug.apk"
+  if [[ -f "$face" || "${SMOKE_WEAR:-}" == required ]]; then
+    "$ROOT/scripts/wear-complication-check.sh" "$face" "$OUT/wear-complication" "$IMAGE"
+  else
+    echo "wear-complication-check: skipped (no $face: ../composeapp/gradlew assembleDebug in testapks/wearapp builds it)"
+  fi
   # CI's minified job puts the tile host beside the fixture; in a checkout it is where build-tile-host.sh left it.
   tiles="$ROOT/testapks/wearapp/build/outputs/apk/wear-tile-host.apk"
   [[ -f "$tiles" ]] || tiles="$ROOT/work/runtime/wear-tile-host.apk"
   if [[ -f "$tiles" || "${SMOKE_WEAR:-}" == required ]]; then
     WEAR_TILE_HOST="$tiles" "$ROOT/scripts/wear-tile-check.sh" "$wear" "$OUT/wear-tile" "$IMAGE"
+    WEAR_TILES=1 WEAR_TILE_HOST="$tiles" "$ROOT/scripts/wear-home-check.sh" "$wear" "$OUT/wear-home-tiles" "$IMAGE"
   else
     echo "wear-tile-check: skipped (no $tiles: scripts/build-tile-host.sh builds it)"
   fi
@@ -1228,6 +1394,10 @@ device_net_cache_crossapp() {
   # The app's network recorded against a fixture server, replayed without it, offline and slow (docs/network.md).
   NETCHECK_PORT=7470 "$ROOT/scripts/network-check.sh" "$APK" "$OUT/network" "$IMAGE"
   APKCACHECHECK_PORT=7490 "$ROOT/scripts/apk-cache-check.sh" "$APK" "$OUT/apk-cache" "$IMAGE"
+  # An app's own processes (android:process, docs/internals/app-processes.md).
+  cp "$ROOT/testapks/process-fixture/process-fixture.apk" "$OUT/process-fixture.apk"
+  docker run --rm --init --platform "$PLATFORM" -v "$OUT:/work" -v "$ROOT/scripts:/checks:ro" --entrypoint bash -e APKSIM=apksim "$IMAGE" \
+    /checks/app-processes-check.sh process-fixture.apk
   # Cross-app activities and services (docs/multi-app.md phases 3 and 4): the test app and the peer fixture, each in an
   # instance of its own, with crossapp-check.py as their system process: package visibility, a result across apps, a
   # refused activity, a pending result across a task switch that must arrive once; the peer's AIDL service bound and
@@ -1244,6 +1414,26 @@ device_net_cache_crossapp() {
     echo "ci-smoke: no peer fixture at $PEER_APK (testapks/composeapp: ./gradlew :peer:assembleDebug); cross-app check skipped" >&2
   fi
 }
+device_notices() {
+  # Whoever copies apksim out of the image must find every notice in it: its own list's texts, and the licences that the
+  # Java runtime and each Ubuntu package bring (a slimmed base or a `path-exclude` of dpkg's would drop them unseen).
+  docker run --rm --init --platform "$PLATFORM" -v "$ROOT/scripts:/checks:ro" --entrypoint bash "$IMAGE" -c '
+    set -euo pipefail
+    python3 -I /checks/notices.py --package /opt/apksim linux
+    [[ -s "$JAVA_HOME/legal/java.base/LICENSE" ]] || { echo "the Java runtime has no legal folder" >&2; exit 1; }
+    packages="$(dpkg-query -W -f "\${Package}\n" | sort -u)" missing=""
+    [[ "$(wc -l <<<"$packages")" -ge 50 ]] || { echo "dpkg names too few packages" >&2; exit 1; }
+    for p in $packages; do [[ -s "/usr/share/doc/$p/copyright" ]] || missing+=" $p"; done
+    [[ -z "$missing" ]] || { echo "no /usr/share/doc/PACKAGE/copyright for:$missing" >&2; exit 1; }
+    echo "notices: $(wc -l <<<"$packages") Ubuntu packages and the Java runtime carry their licences"'
+}
+device_show_taps() {
+  # Show taps (`debug taps`, show_touches): off at a fresh launch, the command and --setting turn it on, no slot keeps it.
+  # The spots themselves are the Mac window's (--window there).
+  docker run --rm --init --platform "$PLATFORM" -v "$OUT:/work" -v "$ROOT/scripts:/checks:ro" --entrypoint python3 "$IMAGE" \
+    /checks/show-taps-check.py app.apk --apksim apksim
+}
+device_notices_then_taps() { device_notices; device_show_taps; }
 device_standby_and_pressure() {
   # A pool of standbys: several apps launched together all launch warm, each in a JVM of its own (APKSIM_STANDBYS).
   # --init: a JVM a standby became is not the script's child, and only PID 1 can reap it.
@@ -1260,7 +1450,22 @@ device_standby_and_pressure() {
   docker run --rm --init --platform "$PLATFORM" -v "$OUT:/work" -v "$ROOT/scripts:/checks:ro" --entrypoint bash "$IMAGE" \
     /checks/check-memory-pressure.sh app.apk apksim
 }
-run_lanes "slot::device_slot" "net-cache-crossapp::device_net_cache_crossapp" "standby-pressure::device_standby_and_pressure"
+device_vpn() {
+  # Live Linux TUN VpnService: ToyVpn-style packet loop, protect() bypass, foreign-rule refusal, restart/quit cleanup,
+  # and addDisallowedApplication(ownPackage) uidrange exclusion.
+  if [[ -e /dev/net/tun ]]; then
+    docker run --rm --init --cap-add=NET_ADMIN --device /dev/net/tun --platform "$PLATFORM" \
+      -v "$ROOT/testapks/vpn-fixture/vpn-fixture.apk:/work/vpn-fixture.apk:ro" \
+      -v "$ROOT/scripts:/checks:ro" --entrypoint bash "$IMAGE" \
+      /checks/vpn-live-check.sh /work/vpn-fixture.apk apksim
+  elif [[ -n "${CI:-}" ]]; then
+    echo "ci-smoke: /dev/net/tun is absent on this CI runner; cannot run live VPN check" >&2
+    exit 1
+  else
+    echo "ci-smoke: /dev/net/tun is absent on this host; live VPN check skipped" >&2
+  fi
+}
+run_lanes "slot::device_slot" "net-cache-crossapp::device_net_cache_crossapp" "standby-pressure::device_standby_and_pressure" "notices-taps::device_notices_then_taps" "vpn::device_vpn"
 fi  # device
 
 if part replay; then
@@ -1298,7 +1503,7 @@ fi  # replay
 
 if part bisect; then
 bisect_snapshots() {
-  BISECTCHECK_PORT=7496 python3 "$ROOT/scripts/bisect-rec-check.py" "$APK" "$OUT/bisect" --image "$IMAGE"  # docs/replay.md
+  BISECTCHECK_PORT=7496 python3 "$ROOT/scripts/bisect-rec-check.py" "$APK" --out-parent "$OUT/bisect" --image "$IMAGE"  # docs/replay.md
   # Screenshot tests in the image (scripts/snapshot.py, docs/snapshots.md), on a small matrix: record goldens, run again
   # against them (the image must give the same pixels), then a spec whose home screen shows something else (one FAB tap)
   # must fail on exactly those captures. Reports in OUT/snapshots/*/report.html.
@@ -1393,6 +1598,12 @@ crawl_lane_evidence() {
   # through --network-host, replayed on a base and a "fixed" launch, the one screen the change reaches walked against a map
   # of the base, and the Markdown with its pictures.
   python3 "$ROOT/scripts/pr-evidence-check.py" "$APK" "$OUT/pr-evidence" --image "$IMAGE" | tee "$OUT/pr-evidence-check.log"
+  # Two separately built APKs signed with the same key (issue 1025): offline recording on base, repeated verify on base
+  # and fixed, and full run/diff/comment on the changed Activity.
+  python3 "$ROOT/scripts/pr-evidence-two-apks-check.py" \
+    "$ROOT/testapks/replay-fix-fixture/replay-fix-base.apk" \
+    "$ROOT/testapks/replay-fix-fixture/replay-fix-fixed.apk" \
+    "$OUT/pr-evidence-two-apks" --image "$IMAGE" | tee "$OUT/pr-evidence-two-apks-check.log"
 }
 CRAWL_LANES=()
 if part crawl || part sweep; then CRAWL_LANES+=("crawl::crawl_lane_main"); fi

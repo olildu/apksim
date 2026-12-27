@@ -5,13 +5,27 @@ title: "adb device: use adb tools without an emulator"
 
 # adb device
 
+Start the simulator in one terminal and wait for the line that says `adb device on localhost:PORT`.
+
 ```bash
-apksim --adb 5600 app.apk &
-adb connect localhost:5600
-adb shell input tap 733 1533
-adb exec-out screencap -p > shot.png
-adb exec-out uiautomator dump /dev/tty
-adb logcat -s MyTag
+apksim --adb auto app.apk
+```
+
+In another terminal, replace `PORT` with the number from that launch. Keep `-s` on each device
+command even if you have only one phone attached. A failed connection can leave the phone as the
+default target. For a script that also taps the screen and saves a screenshot, see the
+[quick start](quickstart.md).
+
+```bash
+serial=localhost:PORT
+if [[ $serial =~ ^localhost:[0-9]+$ ]] && reply=$(adb connect "$serial") &&
+   [[ $reply = "connected to $serial" || $reply = "already connected to $serial" ]] &&
+   state=$(adb -s "$serial" get-state) && [[ $state = device ]]; then
+  adb -s "$serial" exec-out uiautomator dump /dev/tty
+  adb -s "$serial" logcat -s MyTag
+else
+  echo "Check the simulator port and try again." >&2
+fi
 ```
 
 The instance appears in `adb devices` as `apksim_phone`. It speaks adb's transport and sync protocols, so standard
@@ -25,19 +39,29 @@ tools work against it.
 - **Packages and settings:** `pm list packages|features|instrumentation`, `pm path|grant|revoke`, `pm set-app-links` and `pm get-app-links` (and `set-app-links-user-selection`, `set-app-links-allowed`, `reset-app-links`; nothing is verified against `assetlinks.json`), `pm install` and `adb install` of another build of the running app (below) or of an instrumentation-only APK (with `-g` the app's runtime permissions are granted), `wm size|density`, `settings get|put`, `cmd uimode night`, `getprop`.
 - **Bluetooth:** `svc bluetooth enable|disable`, `cmd bluetooth_manager enable|disable|wait-for-state:STATE_ON`, `settings put global bluetooth_on 0|1`, `dumpsys bluetooth_manager`; the app gets `ACTION_STATE_CHANGED` as on a device.
 - **`dumpsys`:** `activity activities|top` (the stack's `ActivityRecord`s and their states, `mResumedActivity`), `window windows` (`Window #N` with `mFrame`, `mCurrentFocus`), `package PKG` (version, SDK levels, permissions and whether they are granted), `alarm`, `jobscheduler` (what the app scheduled) and `notification` (`NotificationRecord`s with their titles and texts), in the layout a device prints, so scripts that grep a device's dump work here. Only what the simulator holds is in them; `dumpsys -l` lists the services.
-- **Files:** `ls/cat/rm/mkdir`, `run-as`, and `adb push/pull` of the app's data folder, `/sdcard` and `/data/local/tmp`. `/sdcard` and what `settings put` sets are kept with the app's data slot across launches, as a device keeps them across app restarts. MediaStore lists a pushed image, video or sound to an app that [may read other apps' media](devices-and-launch-options.md).
+- **Files:** `ls/cat/rm/mkdir`, `run-as`, and `adb push/pull` of the app's data folder, `/sdcard` and `/data/local/tmp`. A push replaces the file only after all the data arrives. If two pushes target the same path, the last successful rename wins. `/sdcard` and what `settings put` sets are kept with the app's data slot across launches, as a device keeps them across app restarts. MediaStore lists a pushed image, video or sound to an app that [may read other apps' media](devices-and-launch-options.md).
 - **Logs and forwarding:** `logcat` (with filters, `-v` formats such as `long`, `epoch`, `uid` and `UTC`, and binary `-B`), so Android Studio's Logcat window shows the app's log; `log -t TAG MESSAGE` to write a line; `adb forward` to a `LocalServerSocket`.
 - **Anything else:** `adb shell apksim CMD` runs any [control command](automation.md).
 
+`adb exec-out screencap` returns a 16-byte header followed by RGBA pixels. The four little-endian 32-bit fields
+are width, height, format (1) and dataspace (0). Use `-p` or a filename ending in `.png` for PNG.
+Headless captures include the whole rectangle even on a round watch. With a window, captures include the
+on-screen keyboard and system bars when shown.
+
+The log holds the latest 20,000 lines. Use `adb logcat -t 16` to print the last 16 and exit, or
+`adb logcat -T 16` to keep following new lines. Short updates no longer scan the entire log.
+
 ## As an emulator: `adb emu`
 
+Run `apksim --adb emulator app.apk` in one terminal. In another, replace `emulator-N` with the
+serial printed by that launch. The first emulator listed by `adb devices` may belong to another app.
+
 ```bash
-apksim --adb emulator app.apk &
-adb devices                     # emulator-5554   device
-adb -s emulator-5554 shell getprop sys.boot_completed
-adb emu status                  # the package, its top activity, the uptime
-adb emu kill                    # quits the instance: [apksim] exit 0: adb emu kill
+adb -s emulator-N shell getprop sys.boot_completed
+adb -s emulator-N emu status
 ```
+
+To quit that instance, use `adb -s emulator-N emu kill` with the same serial.
 
 `adb emu` does not go through the adb device at all: adb's client sends it to an emulator's console, on port N for
 the serial `emulator-N` (or for the only emulator `adb devices` lists), so it cannot reach an instance added with
@@ -86,11 +110,21 @@ app opens in apksim's own window, Studio sees `emulator-N` boot and marks the de
 that APK and the rest of the adb device work as usual. **Stop** ends the instance (through the console's `kill`, or
 by ending its process). One AVD runs one app: install another, with `--name`, for another app or device.
 
+Run one `apksim avd install` (including repairs) or `apksim avd uninstall` at a time per AVD home, even
+for different names. If the home is busy, retry when the other command finishes. Studio's own edits
+do not take this lock.
+
 The AVD is two entries in `~/.android/avd` (or `$ANDROID_AVD_HOME`): `NAME.ini` and the folder `NAME.avd`, whose
 `user-settings.ini` tells Studio to start a small script in that folder in place of the emulator. Nothing in the
 Android SDK, in Studio or in Studio's settings changes, and the other AVDs still run the emulator. `apksim avd
 uninstall NAME` (or Delete in the Device Manager) removes both entries. Studio still needs the SDK's Android
 Emulator package (35.6.11 or later) to start any AVD; `install` warns when it is missing or older.
+
+**Interrupted installs.** You can retry a new `apksim avd install` without requesting a wipe. If an older
+installer was interrupted and you retried with that older version, **back up the app's data before Start**.
+If `NAME.avd/apksim-app-data` is missing, a repair restores it only when both `NAME.ini` and
+`NAME.avd/config.ini` are absent. If either exists, apksim cannot tell the interruption from Studio's
+Wipe Data request. The next Start can erase the app's shared data even after an upgrade and repair.
 
 What does not work, or works differently:
 
@@ -100,13 +134,25 @@ What does not work, or works differently:
   up with. To change that one, run `apksim avd install --name NAME new.apk`. Debug (jdwp) and Apply Changes are not supported
   (see above; use `--debug`).
 - **Wipe Data** erases the app's data at the next Start, as `apksim --fresh app.apk` does. Two AVDs of the same app
-  share its data. **Cold Boot and
-  snapshots** do nothing: every Start is a fresh boot of the app with its data kept.
+  share its data. Repairing the AVD preserves a pending Wipe Data request. **Cold Boot and snapshots** have
+  no effect on the app's data.
 - **The API level** is always 37, whatever Studio shows; network speed and latency settings are ignored, and so is a
   console port: the first free pair is taken.
 - **Other tools** see the AVD too (`emulator -list-avds`, Flutter): the emulator itself cannot start it.
 - **Edit in the Device Manager** may drop the setting that runs apksim. `apksim avd status` says so, and `apksim avd
   install` again repairs it. `install` again also takes a moved APK or launcher.
+
+**If uninstall fails.** `apksim avd uninstall` removes the registration, then moves the AVD folder aside
+before deleting its contents. If the move fails, the error tells you whether uninstall removed `NAME.ini`
+and where the folder remains. Without the registration, retrying by name looks only for the default
+`NAME.avd`. If the folder is elsewhere, recover it manually at the reported path. Retrying could remove
+a different AVD at the default location.
+
+If the AVD folder is a symlink, uninstall refuses to follow it. Verify that `NAME.ini` belongs to the
+AVD you want to unregister, then remove only that file by hand. Leave the link and its target intact.
+
+If cleanup fails after a successful move, the error names the private folder left behind. Do not move
+those files back into place. A partially deleted AVD can look like a Wipe Data request at the next Start.
 
 Checked with Android Studio 2026.2.2: Start and Stop clicked in its Device Manager, and Studio's own classes run
 against the AVD (`scripts/avd-check.py`).
@@ -129,10 +175,21 @@ apksim maestro app.apk flow.yaml
 
 The runner takes `maestro-client.jar` from the Maestro on PATH, else from `~/.maestro/lib`. For another installation
 pass `--client PATH` before the APK. It runs `maestro test` headless on a temporary device with its own app data.
-Each invocation starts clean and discards that device on exit. One invocation can take a flow directory. Use the default local adb server.
+Each invocation starts a new device and discards it on exit. One invocation can take a flow directory. Use the default local adb server.
+The translated classes of the APK are the one thing kept between invocations: a folder per APK, `cache/maestro-classes/<SHA-256 of the APK>/classes`
+under apksim's state folder (`work/` in a source checkout, `~/Library/Application Support/apksim` on a Mac, `$XDG_STATE_HOME/apksim` or
+`~/.local/state/apksim` on Linux, or `APKSIM_HOME`), so the next run translates nothing it already has. To delete them, remove
+`cache/maestro-classes` in that folder, or one APK's folder in it; nothing else is kept. A folder whose APK has not run for 14 days is
+removed at the next run, and when all the folders together pass 2 GB, the least recently run go first. A folder a run is in is never
+removed. The classes need no AOT cache: an `app.aot` that fits the build adds only the startup cache. A folder of split APKs, or a state
+folder that cannot be written, keeps nothing: the run translates its classes as before.
 The temporary adb and driver listeners are unauthenticated on loopback. Run on a trusted host.
 The runner replays Maestro's runtime permission commands after restart. Grants made only through an app
 dialog do not carry over.
+
+`cmd connectivity airplane-mode enable|disable` turns airplane mode on and off: enable
+takes the network offline, and disable ends airplane mode and gives back the conditions it replaced (the launch's
+`--network`). Only airplane mode ends; with it not on, disable changes nothing.
 
 - `stopApp` ends the app JVM. A subsequent `launchApp` runs a new process with the same files and databases.
 - `launchApp` leaves one launcher activity, whose `getIntent()` has the `arguments`, so `back` leaves the app. With
@@ -149,6 +206,10 @@ dialog do not carry over.
   `openLink`.
 - `clearState` or `launchApp` with `clearState: true` also clears the package's private data and its external
   data and media folders. Shared files and device settings survive within the run.
+- `setAirplaneMode` turns the network off or on as `network offline` does; turning it off gives back the network conditions it replaced.
+- `hideKeyboard` closes the on-screen keyboard: the runner starts the app with a soft keyboard, so Back closes it and does not leave the screen.
+- A file picker that a flow opens shows the matching photos and files from the device's Pictures, DCIM or Download folders, newest first. A flow taps one to pick it, or presses Back to cancel.
+- An app's own locale (set through LocaleManager) is cleared with the rest of its data by `clearState`.
 - The runner supports one app. It starts the app once to set up the driver. A restart also starts a new copy of
   the driver, which can take several seconds. `setLocation` does not work. Run one `apksim maestro` at a time: Maestro
   uses a fixed port. If Maestro says that the device "is not connected", look for an `offline` entry in `adb devices`

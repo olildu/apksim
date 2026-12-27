@@ -11,6 +11,8 @@
 #   alias       the intent and getComponentName() name the alias; ActivityInfo.targetActivity the class
 #               (activity-alias-element)
 #   launchers   PackageManager orders by priority: the launcher is the alias (0), not the activity declared first (-1)
+#   back        enableOnBackInvokedCallback: the application's, unless the activity says its own; an activity-alias has no
+#               attribute that counts, it takes its target's (activity-element, activity-alias-element; API 33 and up)
 #   property    PackageManager.Property's types and ParsingPackageUtils.parseMetaData: a resource's ID, else the value as
 #               compiled; PackageProperty: a component's and its application's do not answer for each other, and an
 #               alias's are its own, among the activities'
@@ -29,9 +31,17 @@ own.installed=true
 asked.installed=true
 own and asked differ in=[]
 metaData=true
+backInvoked.application=false
+backInvoked.Alias=true
+backInvoked.LowLauncher=false
+backInvoked.Main=true
+backInvoked.OtherActivity=false
+backInvoked.ResourceBack=true
+resource bool=true
 of LowLauncher={process}
 of Main={process}
 of Alias={process}
+of ResourceBack={process}
 of OtherActivity=dev.apksim.manifestfixture:other
 of MainService={process}
 of OtherService=dev.apksim.manifestfixture:other

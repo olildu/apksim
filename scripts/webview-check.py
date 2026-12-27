@@ -118,7 +118,7 @@ def cost(out, port):
               and "Page untouched" in nodes and node in classes.read_text(), (state, read, nodes))
 
 
-def suite(out, name, *options, tests=f"{PAGE_TEST},{INPUT_TEST},{NAVIGATION_TEST},{FILES_TEST},{INTERCEPT_TEST},{TREE_TEST},dev.apksim.composeapp.WebViewProviderTest", least=119, skips=12, extras=(), app=APP):
+def suite(out, name, *options, tests=f"{PAGE_TEST},{INPUT_TEST},{NAVIGATION_TEST},{FILES_TEST},{INTERCEPT_TEST},{TREE_TEST},dev.apksim.composeapp.WebViewProviderTest", least=124, skips=12, extras=(), app=APP):
     r = subprocess.run([str(ROOT / "apksim"), "--headless", *options, "--instrument", str(TEST), "-e", "class",
                         tests, "-e", "webview", "true", *extras, str(app)],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=900)
@@ -607,6 +607,10 @@ def input(out, port):
         check("a password is typed over the one Tab selected, and turns on no secure keyboard entry for the Mac"
               + (" (not checked: another app has it on)" if secure_before else ""), got[2] == 3 and (secure_before or not secure), (got, secure))
         check("the app is not in front", front != int(re.search(r"pid=(\d+)", say("stats"))[1]), front)
+        # The last frame cannot report an editor. PageField asked the keyboard to go away (issue 1269).
+        check("leaving the reported field hides the keyboard", say("keyboard").endswith("hidden"), say("keyboard"))
+        do(f"tap {x} {field}")
+        check("tapping the field again brings the keyboard back", "showing" in say("keyboard"), say("keyboard"))
         got = do("back")
         check("back: takes the keyboard away and leaves the page there", got[2] == 3 and say("keyboard").endswith("hidden"), (got, say("keyboard")))
         got = do(f"swipe {x} {items + 40 * d} {x} {items - 40 * d} 400")
@@ -622,6 +626,16 @@ def input(out, port):
         check("wheel: up again", 0 <= got[3] < at, got)
         # A finger put down on a page that flings stops it: read before it is lifted.
         up, fling = f"swipe {x} {h - 1200} {x} {h - 200} 80", f"swipe {x} {h - 200} {x} {h - 600} 100"
+        do(up)
+        # During a 120 Hz swipe + fling, snapshots must keep updating before the fling settles.
+        _, _, pre_fling = shot("input-fling-before")
+        say(f"swipe {x} {h - 200} {x} {h - 1100} 200")
+        time.sleep(0.45)
+        _, _, mid_fling = shot("input-fling-mid")
+        check(f"swipe fling: shot updates mid-fling ({pre_fling(w - 10, y)[0]} to {mid_fling(w - 10, y)[0]})",
+              mid_fling(w - 10, y)[0] < pre_fling(w - 10, y)[0] - 20,
+              (pre_fling(w - 10, y)[:3], mid_fling(w - 10, y)[:3]))
+        say("settle 8000")
         do(up)
         free = do(fling)[3]
         do(up)

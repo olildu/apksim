@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Back fixture (scripts/back-fixture-check.sh), built by build.sh beside it. targetSdk 28: not opted in to platform
+     back, so Back goes through ViewRootImpl's compatibility callback and the key's pre-IME path (ViewRootImpl's
+     NativePreImeInputStage) reaches the focused view's onKeyPreIme. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.apksim.backfixture">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
+    <application android:label="back fixture">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Opted in to platform back on its own (the application is not): its Back goes to the default callback, which
+             does not call onBackPressed, so its override is not what Back runs. -->
+        <activity android:name=".Second" android:exported="false" android:enableOnBackInvokedCallback="true" />
+    </application>
+</manifest>

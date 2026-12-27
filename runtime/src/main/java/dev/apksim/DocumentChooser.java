@@ -2,6 +2,7 @@ package dev.apksim;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.provider.DocumentsContract;
@@ -100,11 +101,25 @@ final class DocumentChooser {
     close(dialog);
   }
 
-  static void close(AlertDialog d) {
+  /**
+   * Takes a dialog down, leaving none of its windows on screen. A dismiss that throws (its window went with the
+   * activity's, a restart or a process death) is no error: the dialog is down already. Nor is isShowing() false a sign that
+   * its window is gone: the framework can clear it when the activity stops (`home`) and leave the window attached, which
+   * came back on top at `resume`. Such a window is removed here.
+   */
+  static void close(Dialog d) {
+    if (d == null) return;
     try {
-      if (d != null) d.dismiss();
+      if (d.isShowing()) d.dismiss();
     } catch (IllegalArgumentException e) {
       // its window went with the activity's (process-death, restart)
+    }
+    View decor = d.getWindow() == null ? null : d.getWindow().peekDecorView();
+    if (decor == null || !decor.isAttachedToWindow()) return;
+    try {
+      d.getContext().getSystemService(WindowManager.class).removeViewImmediate(decor);
+    } catch (IllegalArgumentException e) {
+      // already removed
     }
   }
 

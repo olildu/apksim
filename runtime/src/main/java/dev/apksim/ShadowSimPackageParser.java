@@ -2,9 +2,11 @@ package dev.apksim;
 
 import static org.robolectric.util.reflector.Reflector.reflector;
 
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ComponentInfo;
 import android.content.pm.PackageParser;
+import android.os.Build;
 import java.io.File;
 import java.nio.file.Path;
 import java.util.List;
@@ -31,7 +33,34 @@ public class ShadowSimPackageParser {
     if (pkg != null) addInstalled(pkg);
     if (pkg != null) addSplits(pkg, packageFile);
     if (pkg != null) addNativeLibraryDir(pkg, packageFile);
+    if (pkg != null) addBackInvoked(pkg, packageFile);
     return pkg;
+  }
+
+  /**
+   * The back-callback flags the device's parser sets (ParsingPackageUtils.parseBaseAppBasicFlags for the application,
+   * ParsedActivityUtils.parseActivityOrAlias for an activity or activity-alias): ApplicationInfo's
+   * PRIVATE_FLAG_EXT_ENABLE_ON_BACK_INVOKED_CALLBACK, from the application's android:enableOnBackInvokedCallback, which
+   * defaults to on for targetSdk 36 and up; and ActivityInfo's ENABLE or DISABLE bit from the activity's own attribute,
+   * which beats the application's. The legacy parser Robolectric runs does not set them, so an app opted in had no
+   * callback of its own and Back reached the key path. Only where the framework has the attribute (33), and the default
+   * only on 36 and up.
+   */
+  private static void addBackInvoked(PackageParser.Package pkg, File packageFile) {
+    ApplicationInfo app = pkg.applicationInfo;
+    if (app == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+    // The launch APK's manifest was read by AppInfo.load (no second parse); any other APK is read here.
+    ManifestProperties.BackInvoked manifest = AppInfo.backInvoked(packageFile.getPath());
+    if (manifest == null) manifest = ManifestProperties.backInvoked(packageFile.getPath(), pkg.packageName);
+    boolean byDefault = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && app.targetSdkVersion >= Build.VERSION_CODES.BAKLAVA;
+    app.setEnableOnBackInvokedCallback(manifest.application() != null ? manifest.application() : byDefault);
+    int bits = ActivityInfo.PRIVATE_FLAG_ENABLE_ON_BACK_INVOKED_CALLBACK | ActivityInfo.PRIVATE_FLAG_DISABLE_ON_BACK_INVOKED_CALLBACK;
+    for (PackageParser.Activity a : pkg.activities) {
+      Boolean own = manifest.activities().get(a.info.name);
+      if (own == null) continue;
+      a.info.privateFlags = (a.info.privateFlags & ~bits)
+          | (own ? ActivityInfo.PRIVATE_FLAG_ENABLE_ON_BACK_INVOKED_CALLBACK : ActivityInfo.PRIVATE_FLAG_DISABLE_ON_BACK_INVOKED_CALLBACK);
+    }
   }
 
   /**

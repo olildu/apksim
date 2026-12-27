@@ -19,9 +19,17 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `Host.arrange`, as every stack change does. `rec-check.py` checks when they come.
   `scripts/replay-adb.py BUNDLE -s SERIAL --yes` plays a bundle on a device over adb (the checkpoint's data, /sdcard
   and Settings put back, its display set, `input.jsonl` at its recorded offsets; the network is live; issue 192).
-  It replaces the app's data, /sdcard files and Settings values there, so it stops without `--yes` and backs the
-  app's data up first (`--backup-dir`, `--no-backup`); `--dry-run` prints the plan and touches nothing. Only run
-  against apksim's own adb device so far, not a phone or emulator. Serve and beam give the instance `--rec-crash-id RID` (and serve `--rec-crash-dir`): a crash's bundle is then written as `RID.apkrec` in the session's recordings folder (a beam instance: its out folder's `rec/`, `BeamSandbox.recDir`), `Session.claimCrashBundle` makes it one of the session's recordings once the instance has gone, and the tab's end message carries `"rec":"RID"` (issue 516; `serve-check.py --crash-app ID --crash-rec`, by hand: not in CI; the beam side not run).
+  Only `--dry-run` works without `--yes`. Check before calling adb, even without data.zip (installation,
+  force-stop, device settings and input still apply). Before replacing app data, use a fresh backup directory
+  and check the pull against the device's folders and file sizes, or use `adb shell -T` for run-as tar's status
+  and check both end blocks after the padded last member. apksim's own adb device exposes the slot directly
+  without find, chown or restorecon. The backup excludes shared files and Settings. No automatic rollback.
+  Refuse `--capture` on apksim before install or force-stop. `AdbShell.screenrecord` waits for a time
+  limit or disconnect and its shell lacks PID expansion, kill, stat and rmdir. A disconnect gives no
+  confirmation of a finished movie. Try each display reset, capture and logcat independently on exit.
+  Publish a log only after a successful dump and local write. `replay-adb-check.py` exercises these
+  failures and per-run staging with a stand-in adb.
+  The device path has only been run against apksim's own adb device, not a phone or emulator. Serve and beam give the instance `--rec-crash-id RID` (and serve `--rec-crash-dir`): a crash's bundle is then written as `RID.apkrec` in the session's recordings folder (a beam instance: its out folder's `rec/`, `BeamSandbox.recDir`), `Session.claimCrashBundle` makes it one of the session's recordings once the instance has gone, and the tab's end message carries `"rec":"RID"` (issue 516; `serve-check.py --crash-app ID --crash-rec`, by hand: not in CI; the beam side not run).
 - `ReplayPlan`, `Replay`: `apksim replay BUNDLE` (docs/replay.md): the checkpoint's slot, device and stack, `input.jsonl` fed to
   the Host loop at its offsets, the HAR answering, frames compared; exit 0/3 (diverged)/10; `scripts/replay-check.py`. `report.json`'s `requests`
   (`Net.replayReport`, `Recording.report`) says what happened to each request: every HAR entry with how often it was
@@ -38,6 +46,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   cold launch; not a here-string, which bash 3.2 writes to the temp folder); `Replay` types the run's final text over its events, only into a password field, and `NetEngine.blanked` makes the request that is matched, logged and reported. `scripts/check-secrets.sh` (CI), `scripts/replay-check.py --secrets` (by hand); an unmatched request that differs only in query values names `--network-ignore-query NAME`, and
   `apksim replay --loose` (`--network-loose`) answers it from the closest such entry, marked in the report.
   `scripts/bisect-rec.py BUNDLE BUILD...`: the first build whose replay diverges, an HTML report (`bisect-rec-check.py`).
+  `bisect-rec-check.py APP.apk [OUT | --out-parent DIR]` used to clear OUT even for a missing APK. It checks
+  inputs before creating output and rejects symlinks and paths like `missing/../link` before resolving them.
+  An explicit OUT must be new or empty and separate from the inputs. Otherwise each run gets a fresh `run-*`
+  directory under `work/bisect-check` or DIR, so an earlier recording can be reused. `ci-smoke.sh` passes
+  `--out-parent "$OUT/bisect"` so the same smoke folder works on a retry. `bisect-rec-output-check.py`
+  (CI quick checks) tests refusals, staging and reruns with stand-ins for recording, Docker and the bisect.
   `apksim replay --journey` writes journey.json (taps resolved to nodes: `Journey`), run by `scripts/journey.py` (JUnit XML; `journey-start-check.py`: its start and steps' timing, against a stand-in apksim; `check-journey.sh`: `JourneyCheck`, which texts it may expect and how taps and presses become steps, on a stand-in screen).
   Handwritten `expect` entries may match `desc` via `nodes` or a visible `view` class via `ui tree`.
   `home-resume` checks `stack` before and after Home and requires the original class resumed and `stats`

@@ -1,0 +1,40 @@
+# Run against the Compose test app with apksim maestro (website/docs/adb-device.md "Maestro"). A screenshot, and
+# hideKeyboard after typing: its Back must close the keyboard, not leave the Trips screen. The last launchApp keeps the
+# app running: a device brings the same activity to the front, with the text typed in it still there; a second copy
+# would open on Home without it.
+appId: dev.apksim.composeapp
+---
+- launchApp:
+    clearState: true
+- tapOn: "Trips"
+- tapOn: "Trip note"
+- inputText: "Keyboard check"
+- hideKeyboard
+- assertVisible: "Keyboard check"
+- launchApp:
+    stopApp: false
+- assertVisible: "Keyboard check"
+- takeScreenshot: maestro-device-shot
+# Keyboard return (SoftKeyboard.tick). The activity's editor only has focus, so nothing raises its keyboard until it is
+# tapped. Tapping it raises the keyboard; the first Back hides it and leaves the screen. Each editor is picked by its
+# status line and the button below it: the status is not "above" itself and the button is not "below" its own label, so
+# the only node between them is the EditText (the "Add overlay" button is excluded by "above" in the dialog).
+- openLink: "apksim://dialogs?ime=1"
+- assertVisible: "Open editor"
+- tapOn:
+    below: "Activity bottom.*"
+    above: "Open editor"
+- pressKey: Back
+- assertVisible: "Open editor"
+- tapOn: "Open editor"
+- assertVisible: "Close editor"
+- tapOn:
+    below: "Dialog bottom.*"
+    above: "Add overlay"
+- pressKey: Back
+- assertVisible: "Close editor"
+- pressKey: Back
+- assertVisible: "Open editor"
+- assertNotVisible: "Close editor"
+- pressKey: Back
+- assertNotVisible: "Open editor"

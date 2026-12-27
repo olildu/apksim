@@ -59,6 +59,27 @@ class NativeLoaderTest {
     for (name in listOf("own", "mid", "near", "deep")) assertEquals(emptyList<String>(), OnLoadDepsFixture.load(name))
   }
 
+  // ART reads what JNI_OnLoad returns: a library that says no is not loaded, then or later, and an app with a fallback for
+  // that (or a loader helper that tries again) needs the UnsatisfiedLinkError. A version there is none of counts as no.
+  @Test fun aJniOnLoadThatFailsFailsTheLoad() {
+    for ((name, why) in listOf(
+      "err" to "JNI_ERR returned from JNI_OnLoad in ",
+      "version" to "Bad JNI version returned from JNI_OnLoad in ",
+      "throws" to "JNI_ERR returned from JNI_OnLoad in ",  // in place of its own exception
+    )) {
+      OnLoadResultFixture.runs = 0
+      val first = OnLoadResultFixture.load(name)
+      assertTrue("$name: $first", first is UnsatisfiedLinkError && first.message!!.startsWith(why))
+      val again = OnLoadResultFixture.load(name)
+      assertTrue("$name again: $again", again is UnsatisfiedLinkError && again.message!!.startsWith("JNI_OnLoad failed on a previous attempt"))
+      assertEquals("$name: runs", 1, OnLoadResultFixture.runs)
+    }
+    OnLoadResultFixture.runs = 0
+    assertEquals("from JNI_OnLoad", (OnLoadResultFixture.load("pending") as? IllegalStateException)?.message)
+    assertEquals("loaded all the same", null, OnLoadResultFixture.load("pending"))
+    assertEquals("pending: runs", 1, OnLoadResultFixture.runs)
+  }
+
   // Exported Java_* functions in direct and transitive DT_NEEDED dependencies are bound when their dependent library is
   // loaded (matching ART's FindNativeMethod -> bionic dlsym(handle)), with the loaded library taking precedence over its
   // dependencies. The child's JNI_OnLoad runs too, as the parent has none.
@@ -688,6 +709,13 @@ class NativeLoaderTest {
   // modes, regex_t, passwd, pathconf, sendfile, getnameinfo, the __sF streams (hostfixture.c).
   @Test fun numbersAndLongDoublesAreAndroids() = assertEquals("ok", libc("numbers"))
 
+  // Strict IEEE-754 binary128 exception flags and sub-half-ULP directed rounding for sqrtl (macOS shim and Linux glibc;
+  // bionic's compiler-rt soft-fp helpers leave FE_INVALID clear and ignore FE_TOWARDZERO in __divtf3).
+  @Test fun sqrtlRaisesInvalidAndRoundsStrictIeee() {
+    assumeTrue(System.getProperties().stringPropertyNames().any { it.startsWith("apksim.") })
+    assertEquals("ok", libc("sqrtlIeee"))
+  }
+
   @Test fun textAndPathFunctionsAreAndroids() = assertEquals("ok", libc("text"))
 
   // Byte and wide character classes, order, dates and nl_langinfo: the "C" locale with UTF-8, whatever the host's is.
@@ -727,6 +755,12 @@ class NativeLoaderTest {
 
   // AF_UNIX SCM_RIGHTS descriptor passing over sendmsg/recvmsg, MSG_CMSG_CLOEXEC, MSG_PEEK safety, and MSG_CTRUNC cleanup.
   @Test fun unixRightsTransferDescriptors() = assertEquals("ok", libc("unixRights"))
+
+  // Chromium's async resolver uses libandroid.so's android_res_nquery/nsend/nresult/cancel and android_getaddrinfofornetwork.
+  @Test fun multinetworkDnsQueriesResolveThroughLibandroid() {
+    assumeTrue(mac || System.getProperties().stringPropertyNames().none { it.startsWith("apksim.") })
+    assertEquals("ok", libc("multinetworkDns"))
+  }
 
   @Test fun extendedAttributesAreLinuxs() = assertEquals("ok", libc("attributes"))
 
@@ -1166,6 +1200,16 @@ class NativeLoaderTest {
     // And leaves those that are not its own alone: a thread that ends in C++ code, and a C++ exception through a C function.
     val others = UnwindFixture.others()
     assertTrue(others, others == "arm64" || others == "left 0, caught 42")
+  }
+
+  // The first call after a library was loaded takes a lock, which a handler that calls too must not find held by its own thread.
+  @Test fun aSignalHandlerMayAskTheUnwinderWhileItLearnsOfALibrary() {
+    val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+    val dir = File(ctx.filesDir, "unwinder").apply { mkdirs() }
+    val library = File(ctx.applicationInfo.nativeLibraryDir, "libunwindruntime.so")
+    repeat(20) { library.copyTo(File(dir, "libcopy$it.so"), overwrite = true) }
+    val seen = UnwindFixture.handler(dir.path)
+    assertTrue(seen, seen == "arm64" || seen == "handled")
   }
 
   // Loaders walking BaseDexClassLoader's systemNativeLibraryDirectories / java.library.path find valid 64-bit ELF

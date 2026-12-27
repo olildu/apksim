@@ -97,7 +97,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   unimplemented NDK libraries (`libvulkan.so`, `libaaudio.so`, etc.) still fail, though loading those libraries by their
   placeholder path returns a handle with no functions (`NativeLoaderTest.systemLibrariesAreFoundOnClassLoaderPathAndLoadAsSystem`).
 - `JNI_OnLoad` runs at a library's first `System.load`/`loadLibrary`, even when it is already in the process as another
-  library's DT_NEEDED (`Module.jni_onload_done`), as ART keeps its own list of libraries loaded from Java. Before it
+  library's DT_NEEDED (`Module.jni_onload`), as ART keeps its own list of libraries loaded from Java. Before it
   ran only for a library not loaded yet: libfbjni, which React Native's libreactnative needs and `HybridData` then loads,
   never registered its natives (`UnsatisfiedLinkError: NativeRunnable.run()` on the JS thread). `onloadfixture.c` /
   `NativeLoaderTest.jniOnLoadRunsForALibraryFirstLoadedAsADependency`; the parent library there has a `JNI_OnLoad` of its
@@ -113,8 +113,17 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   device, when a class loader was collected; nothing is unloaded here, so it never runs. HowdySkip 1.8.13 (Skip's public sample app) ended with
   SIGTRAP as it loaded; with this and `<fts.h>` (below) it runs on a Mac: its three tabs, editing an item, saving to a file and reading it back after `restart`. Its libraries still
   lack `AChoreographer_*`, `pthread_mutex_timedlock`, `sigsuspend`, `clone`, `execvpe` and `posix_spawnattr_setflags`, none of which was called. Not done: ART's list is by path
-  as it was given, apksim's by file, so two spellings of one path run it once here and twice there; and what
-  `JNI_OnLoad` returns is not read (ART throws UnsatisfiedLinkError for `JNI_ERR` or an unknown version).
+  as it was given, apksim's by file, so two spellings of one path run it once here and twice there.
+- **What `JNI_OnLoad` returns** (`run_onload`, `native/jniclasses.h`, for both hosts): `JNI_ERR`, or a version other than
+  1.2, 1.4 and 1.6, throws UnsatisfiedLinkError with ART's words, in place of an exception the function left, and every
+  later load of the library throws without running it again (ART's `JavaVMExt::LoadNativeLibrary` and `JVM_NativeLoad`).
+  Before, the load succeeded, so an app with a fallback for a library that says no called into one that never set itself
+  up. An exception left with a good version reaches the caller and the library counts as loaded, there as here.
+  `onloadresultfixture.c` / `NativeLoaderTest.aJniOnLoadThatFailsFailsTheLoad`. The words name the library, ART's its path.
+- **The lock around a load** is a device's: `ElfLoader.load` and `loadFile` hold one lock while `JNI_OnLoad` runs, so a
+  `JNI_OnLoad` that waits for a thread which itself calls `System.loadLibrary` never returns. It does not on a device
+  either: libcore's `Runtime.load0` and `loadLibrary0` are `synchronized` on the one `Runtime` (read for Android 10 to
+  16). `dlopen` on that other thread works on both: the ELF loader's own lock is let go before `JNI_OnLoad`.
 - `dlsym(RTLD_NEXT, name)` (bionic's handle -1) finds the next definition after the calling library, never its own
   (issue 875): `s_dlsym` takes the caller from its return address and `elf_find_next` searches the libraries loaded
   after it (ahead of it in the newest-first `modules` list; the nearest wins), then its local group past it (its
@@ -310,9 +319,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   to it is looked for by its descriptor (F_GETPATH), not only in the names just read, which a rename meanwhile can leave out. IN_Q_OVERFLOW comes as soon as an event is lost, in the room kept for it, since there may be no later event. *Not done*: IN_OPEN, IN_ACCESS and IN_CLOSE_NOWRITE never come; changes in quick succession can be
   told as one (a file made and deleted between two looks is not told at all; two files that swap names are told as two moves); a `truncate` by path is followed by an IN_CLOSE_WRITE, which Linux does not send; writes to a file by another
   process are closed at once as far as IN_CLOSE_WRITE goes; at most 4,096 watched files and folders in the process have a descriptor (`MAX_FILES`), and past that a file is followed by name only: its writes, closes and changed attributes are not told; so is a symlink or a pipe always, and one moved to another watched folder is an IN_DELETE there and an IN_MOVED_TO here, not a pair; a `dup` of the fd is a plain socket. `inotifyfixture.c` / `InotifyTest`; an earlier version of the same source as a program (`-DMAIN`) passed on a Linux 6.8 kernel, 3 of 3 runs.
-- Also for Flutter (Mac only): `__system_property_find` answers NULL for every name, as `__system_property_get`
-  answers "" (no property has a value; Linux's shim did so already), and `__system_property_read_callback`/`_read` take
-  the NULL (before, the stub's -1 came back as a pointer); `sched_setaffinity` succeeds and changes nothing,
+- System properties (`bionic_common.c`, both hosts): `ro.build.version.sdk` is "37", as `android_get_device_api_level`
+  says, and `ro.build.version.codename` is "REL", through `__system_property_get`, `_find`, `_read` and `_read_callback`.
+  Every other name is absent ("" and NULL), which the readers take. The level was absent too but for a Mac with `APKSIM_AAUDIO=1`, and a library that cannot read it may
+  refuse to go on: MapLibre's `JNI_OnLoad` logged "cannot read the Android API level" and registered no methods. The
+  NDK's `__builtin_available` reads both: with no level it takes 10000, and with no codename a preview, so either one
+  missing makes it say yes to every version. The others stay absent: the device's identity is per instance and Java's (`DeviceIdentity`). `check_properties` in
+  `loaderfixture.c`.
+- Also for Flutter (Mac only): `sched_setaffinity` succeeds and changes nothing,
   `sched_getaffinity` gives every CPU, `__sched_cpucount` (CPU_COUNT) counts them, `pthread_getschedparam` gives
   SCHED_OTHER (Linux's 0) at 0; `__openat_2`, `lseek64`, `malloc_usable_size` (`malloc_size`), and `__gnu_strerror_r`
   (Mac and Linux, issue 801: translates Android errno with `a2d_errno` on macOS, unlike host `strerror` fallthrough,
@@ -374,7 +388,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     launcher's list) after that.
   - *Functions added with it* (`bionic_libc.c`, both hosts; `hostfixture.c`): `strerror` and `strerror_r` (error numbers;
     glibc's symbol is the GNU one), `strtold`, `strtold_l`, `wcstold` (Android's long double is an IEEE quad in a vector
-    register, with a double's precision on the Mac), `ilogb`, `fegetround`/`fesetround`, `pathconf`, `localeconv`, `isatty` (never), regex, `fnmatch`,
+    register, with a double's precision on the Mac), `lroundl`/`llroundl`, `sqrtl` (bit-exact IEEE-754 binary128 in
+    integer arithmetic on the Mac, `sqrtf128` on x86_64 Linux, host `sqrtl` on arm64 Linux; needed by libraries such as
+    ML Kit's `libbarhopper_v3.so`), `ilogb`, `fegetround`/`fesetround`, `pathconf`, `localeconv`, `isatty` (never), regex, `fnmatch`,
     `basename`/`dirname` (Linux), `glob` (above; macOS's `gl_matchc` is an int), `nl_langinfo`
     (other item numbers; its stub's NULL crashed the usual `strcmp(nl_langinfo(CODESET), "UTF-8")`), `getpwuid`, `getgrgid`
     and their kin (the app's user and group, not the Mac's or the image's), `gethostname` (Mac: "localhost"), and every stdio function that
@@ -399,14 +415,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     `setitimer` (Luanti's Lua profiler: its signal would end the process, no handler being installed) and `__libc_init` (WireGuard's
     command-line programs). Each app's 12 s on the Mac ended as before.
   - *Not done*: `glob` with `GLOB_ALTDIRFUNC` on the Mac (the app's `readdir` gives Android's structs: it fails with ENOSYS); `%Lf` of an x86_64 app prints
-    the x87's number on Linux; the rest of the long double functions on the Mac (`sqrtl`, `fmodl`, ...) and x86_64 Linux are refused.
+    the x87's number on Linux; the rest of the long double functions on the Mac (`fmodl`, `sinl`, ...) and x86_64 Linux are refused.
 - **Flutter** (on an Apple Silicon Mac and in the Linux image: "On Linux" below; the figures are the Mac's): the engine in the APK runs, and draws with Impeller on GLES ("Native
   EGL" below), a plugin's textures and Android views among its own ("External textures"). The corpus's four (LocalSend, Trudido, TU Expense, Sossoldi) reach their first screen, and a tap changes it
   (screenshots looked at, 2026-12-21).
   - *Without a GLES library* `elf_load` refuses `libflutter.so`, if it has a DT_NEEDED on `libEGL.so`, before its constructors run (issue
     845), as Impeller goes on with a NULL config after EGL failed (SIGSEGV). One line says what is missing (`nativegl_problem`: none on this Mac and `apksim gles install`, `--gles off`, or the folder and dyld's
     reason, without its list of paths) and is the UnsatisfiedLinkError's text too: Flutter's ReLinker catches that and blames the ABI ("Could not find
-    'libflutter.so'. Looked for: [armeabi-v7a]"), an uncaught exception, exit 10. The exit line, the log's last, says the real reason again (`ElfLoader.refusal`, for any library an uncaught exception names that did not load earlier), and the other engine is not suggested then (`ElfLoader.lacksGles`). Any other library that lacks it gets the same
+    'libflutter.so'. Looked for: [armeabi-v7a]"), an uncaught exception, exit 10. The exit line, the log's last, says the real reason again (`ElfLoader.refusal`, for any library an uncaught exception names that did not load earlier), and the other engine is not suggested then (`ElfLoader.notApksims`). Any other library that lacks it gets the same
     line as it loads, before its missing imports, and again at its end if it crashes or aborts after a call that failed for it (host.md "Fatal signals"). One that imports none and asks `dlsym` (SDL) gets NULL, and the line then (`gles_symbol`). `scripts/gles-check.py --launch` has the cases.
   - *Start-up* ("ANGLE's shaders" below; an M4 Pro under a load of about 10 from other work and, for the warm ones, 7; medians of 5 interleaved headless launches, 3 for the warm
     ones, in ms from the command to the first frame native code posted, `native-frame` in the log; "before" is `-Dapksim.shaderCache=false`; a build without the change
@@ -494,7 +510,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   load as a DT_NEEDED, with stubs (the APK's own copy first). Before, every name gave a handle. EGL and GLES keep
   theirs (`dlsym` finds `glGetString` and `eglGetCurrentContext`, and the other `gl*` functions once Java has a real context: rendering.md "GLES"; with native EGL every function the library has). `libcfixture.c` `dlopen`,
   `unimplemented`.
-- On macOS, `APKSIM_AAUDIO=1` exposes `libaaudio.so` and reports SDK 37 to native property queries so Oboe can
+- On macOS, `APKSIM_AAUDIO=1` exposes `libaaudio.so` so Oboe can
   open a shared output callback stream. `native/aaudio.c` adapts mono/stereo PCM16 or float blocks to the default
   AudioUnit output, with the unit muted. The first non-silent block is logged before volume control. This path
   needs an output device. Recording, blocking writes and OpenSL ES are unsupported. The launcher sends
@@ -603,6 +619,27 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     so the shim reports `MSG_CTRUNC` without returning or closing descriptors while keeping them queued for the real
     `recvmsg`); `recv`/`recvfrom`/`read` on a Unix socket with pending `SCM_RIGHTS` do not close discarded descriptors
     on macOS as Linux does; and other ancillary control types besides `SCM_RIGHTS` and `SO_TIMESTAMP` are ignored.
+  - `libandroid.so` multinetwork DNS (`bionic_net.c`, `-lresolv`, Mac only): `android_getaddrinfofornetwork` delegates
+    to `net_getaddrinfo`; `android_res_nquery`, `android_res_nsend`, `android_res_nresult`, and `android_res_cancel`
+    run `dns_query(3)` on a detached `apksim-dns` worker over an `AF_UNIX` `SOCK_STREAM` socketpair (`FD_CLOEXEC`,
+    `SO_NOSIGPIPE`), setting the DNS header's `QR` bit on synthesized `/etc/hosts` answers, honoring `net_offline`
+    (`-ENETUNREACH`), and setting `*rcode` before returning `-EMSGSIZE` when `anslen` is smaller than the reply
+    (matching AOSP's `resNetworkResult`). When `dns_query` returns `< 0` (macOS sets `h_errno=NO_DATA` for NXDOMAIN,
+    NODATA, and SERVFAIL alike), the worker queries the wire reply via `res_nsend` first: any non-NXDOMAIN reply (such
+    as NOERROR/NODATA for an existing TXT-only name, or a live answer) passes straight through, and no reply (including
+    SERVFAIL, where macOS's `res_nsend` returns `-1`) returns `-EIO` without consulting `getaddrinfo`, so a temporary
+    resolver failure never turns into a cacheable empty NOERROR or NXDOMAIN reply. Only when `res_nsend` returns
+    NXDOMAIN does it check `getaddrinfo` for `/etc/hosts` or split-DNS names: if `getaddrinfo` finds an address of the
+    asked family (`A`, `AAAA`, or `ANY`), the worker returns `-EIO` rather than an empty NOERROR reply; if the name
+    exists without that record type it synthesizes NOERROR/NODATA (`rcode=0`, zero answers); otherwise it keeps
+    `res_nsend`'s NXDOMAIN (`rcode=3`). Checked offline by `dnsfallback.c` in `native-loader-check.sh` (faking
+    `dns_query`, `res_nsend`, and `getaddrinfo` across NXDOMAIN, NODATA, SERVFAIL, no-reply with cached IPv4 across
+    `A`/`TXT`/`SRV`/`HTTPS`/`AAAA`, failed `/etc/hosts` address lookups, and `-EMSGSIZE` `*rcode`) and live by
+    `hostfixture.c` `multinetworkDns` /
+    `NativeLoaderTest.multinetworkDnsQueriesResolveThroughLibandroid` (Mac; skipped under apksim on Linux where
+    `libandroid` multinetwork DNS is not shimmed yet). Not done: per-network routing (`net_handle_t` and `flags` are
+    ignored), preserving EDNS options/header flags in `android_res_nsend` (rebuilt from name, class and type), and
+    Linux `libandroid` multinetwork DNS.
 - `alooper.c` (Mac and Linux): the NDK's `ALooper_*` (prepare, forThread, acquire, release, addFd, removeFd,
   pollOnce, pollAll, wake), which native SDKs run their event loops on (issue 477: Mapbox's common library ended the
   app at `ALooper_prepare`). Watched fds are polled with poll(2), level-triggered as epoll is, with Android's
@@ -627,7 +664,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     Choreographer, whose frame times are on the app's clock: each vsync looked 38 hours late to it (`flutter-check.py`'s `vsync_clock`), now 0-2 ms.
     A refresh rate callback is called once, as the display has one mode. Checked by three `NativeLoaderTest`s (`choreographer` in `loaderfixture.c`: a native
     thread, the main thread, a HandlerThread), `native-pace-check.py` and `flutter-check.py`; not compared with a device. Not done: `ASurfaceControl` and
-    choosing among timelines. Java's own `Choreographer` on a HandlerThread in a test run is untouched, and runs unpaced there.
+    choosing among timelines. Java's own `Choreographer` on a HandlerThread runs unpaced in a test run without `--realtime-clock`.
 - `nativeactivity.c` (Mac and Linux): `android.app.NativeActivity`'s framework natives via `ShadowSimNativeActivity`
   and `NativeActivityBridge`. `loadNativeCode` loads the path `findLibrary` returns through `ElfLoader.loadFile`
   (the app's own space, its module handle now returned by the loader) and calls `elf_find_in_group` for the
@@ -803,13 +840,35 @@ daemon on the Mac. In the image its screen shows an error: a raw `openat("/stora
 `devicepaths.c`, which only the C library's calls go through. Reading a 25 MB library's code for sites takes under 2 ms once in
 memory, and loading read all of it before too (for `mrs`).
 
-Not done: a WireGuard tunnel was not brought up (`VpnService`). On the Mac: Go's SIGURG preemption (a goroutine that loops without
+Not done: a WireGuard tunnel on macOS (`VpnService` on Linux Docker is supported with `--cap-add=NET_ADMIN --device /dev/net/tun`, see `docs/linux-docker.md` and `docs/internals/network.md`). On the Mac: Go's SIGURG preemption (a goroutine that loops without
 calls is not interrupted) and its profiler's timers; child processes (`clone` is ENOSYS) and a raw thread `exit`; futex
 operations other than WAIT, WAKE, their BITSET forms (Rust's thread parking, whose deadline is absolute: answered with ENOSYS, each idle
 tokio worker kept a core busy; the bits are not looked at, a wake reaches every waiter; `libcfixture.c` `futex`) and the PI locks (next section), so
 REQUEUE, CMP_REQUEUE and WAKE_OP; inotify, netlink (Go lists no network interfaces, as on Android 11 and
 later); a bad pointer is a crash where the kernel says EFAULT. `svc` with another number than 0, or in code made at run time, still ends with
 SIGSYS (host.md "Fatal signals"; `gaps-fixture`). A 4 KB-aligned library of this kind under `--move-shared-data` was not tried. On x86_64 Linux nothing is rewritten (next section).
+
+### Libraries that check their own code
+A library that compares its code in memory with a checksum from its build, or with its file, finds a difference (issue 1301) and may take it for tampering. Code that protects
+itself does this. On a device the linker writes relocations into data only; here, on arm64, the loader also changes these instructions in memory, never in the file:
+
+| In the library's code | becomes | in |
+|---|---|---|
+| `svc #0` | a branch to its thunk | a library that has one, both hosts (`raw_patch`) |
+| `mrs xN, tpidr_el0` | a branch to its thunk | a library with an `svc #0`, both hosts (`raw_patch`) |
+| `mrs xN, tpidr_el0` | an `adrp` of the module's page | every other library, both hosts (`patch_thread_pointer`) |
+| `mrs xN, ctr_el0` | a `mov` of the line sizes | every library, Mac (`raw_patch_cache_type`) |
+| the first 16 bytes of `__clear_cache` and `__aarch64_sync_cache_range` | a jump to `sys_icache_invalidate` | a library with these symbols, Mac (`patch_clear_cache`) |
+
+`--move-shared-data` (Mac, only when asked for) also changes the instructions that refer to the data it moves. On x86_64 Linux none of this is done.
+
+- *What it looks like*: whatever the library does about tampering. The issue's ends the process with a system call of its own, which on the Mac reads
+  `[apksim] exit 127: native code ended the process (the exit_group system call)`; the number is the library's. Another may crash on purpose or refuse to work, and nothing in the log names the check.
+- *Why the code is not left as it is*: the Mac has no Linux kernel to answer the call. macOS takes the number of an `svc` from x16, where Linux has it in x8, so the call either is another one of macOS's or ends in
+  SIGSYS: a SIGSYS handler would miss the first kind. The thread pointer has no trap to answer at all: the instruction reads the host's own (Linux) or not bionic's (Mac), and the stack guard would come from there.
+- *Checked* on a Mac and an API 37 emulator with two small libraries, with and without an `svc #0`, that print their own instructions: each row above changes here and none there (of the last row, `__clear_cache` alone was run).
+  The issue's app ends as quoted here and goes on there. arm64 Linux was read from the code, not run.
+- *Not done*: showing such a library its original bytes. A read of its own code is an ordinary load, which nothing here sees. For one app's library, compare its file with memory at the sites above before looking for another cause.
 
 ### Go on x86_64 Linux
 `bionic_is_go_asking` (`linux/bionic_linux.c`), for a library that defines runtime/cgo's `x_cgo_inittls`. Status (React Native, with a gomobile library) crashed at the library's first call, then hung.
@@ -853,13 +912,14 @@ search goes on from there. One reference to the last exception of each thread is
 ### The rest of the unwinder
 Bionic's libc has all of `_Unwind_*`, and a Rust or C++ library linked without its own calls it to throw, to clean up or to walk its stack. They were missing imports. On x86_64 Linux they are libgcc's, whose structs and registers' numbers are the
 same. It finds a function's frame description only in libraries that glibc loaded, so each of the app's gives its `.eh_frame` to `__register_frame_info` before the first walk after it was loaded (`know_modules`; nothing at load, and nothing in a process that never walks).
+`know_modules` holds signals back on its thread while it has its lock, but for the faults the JVM needs: a handler that asks the unwinder there (only one set by a library's own `rt_sigaction`, as Go's are, ever runs) would wait for its own thread.
 `_Unwind_Resume` goes on with libgcc's for an exception that this unwinder raised, which a list of the last 16 on each thread tells, and as above for one of a library's own unwinder. The last also compares the exception's kind, as a caught one's memory may be another's by then.
 - *Other unwinders.* From the first walk on libgcc can read the app's frames in every unwind of the process. glibc's `pthread_exit` is one, which then ran C++ frames' handlers with a context they cannot read (SIGSEGV): so `pthread_exit` no longer unwinds (`leave_thread`, above).
   And the functions that ask about a frame (`_Unwind_GetIP` and the others) also get LLVM's contexts, from a C++ exception that passes a C function with a cleanup whose personality imports them: those are told by their first word, a table in one of the app's libraries, and answered with 0 as the missing
   import was, so that function's cleanup is passed over (it runs on a device), and so is a `catch` of a C++ library whose personality is its own but not its unwinder.
-- *Tests*: `unwinderfixture.c`, `unwindfixture.cpp` / `NativeLoaderTest.theUnwinderOfAndroidsLibcWalksAndCleansUp`: a walk that finds the function that asked for it, a function of a library loaded after that walk, a forced unwind whose cleanup starts another, an exception that nobody catches, then a thread that ends in C++ code and a C++ exception through C.
-- *Not done*: arm64, on both hosts; `_Unwind_Find_FDE` and `__register_frame`; an exception of this unwinder that passes a function of `libc++_shared.so`'s with a `catch` or a destructor, whose personality would read its context as LLVM's; a library whose frames' records do not end with an empty one, or whose table is not of the version every linker writes, is passed over, so a walk ends there. The first walk after a load takes a lock and memory, so one from a handler of a crash inside
-  `malloc` can hang.
+- *Tests*: `unwinderfixture.c`, `unwindfixture.cpp` / `NativeLoaderTest.theUnwinderOfAndroidsLibcWalksAndCleansUp`: a walk that finds the function that asked for it, a function of a library loaded after that walk, a forced unwind whose cleanup starts another, an exception that nobody catches, then a thread that ends in C++ code and a C++ exception through C. `aSignalHandlerMayAskTheUnwinderWhileItLearnsOfALibrary`: a thread sends signals during the first call after each of 20 loads; without the held signals it hung in 5 of 5 runs.
+- *Not done*: arm64, on both hosts; `_Unwind_Find_FDE` and `__register_frame`; an exception of this unwinder that passes a C++ function with a `catch` or a destructor whose personality has an unwinder of its own, which would read its context as LLVM's: `libc++_shared.so`'s functions, those of every library of the app that links it, and those of one with the NDK's C++ runtime linked in; a library whose frames' records do not end with an empty one, or whose table is not of the version every linker writes, is passed over, so a walk ends there. The first walk after a load takes memory, so one from a handler that interrupts
+  `malloc` can hang. So can a handler's walk that interrupts libgcc's own first look at a library, when it sorts that library's functions with a lock held.
 
 ## Native EGL
 `native/nativegl.c` and `NativeWindows` (Apple Silicon Macs): `libEGL.so`, `libGLESv2.so` and `libandroid.so`'s `ANativeWindow_*` for an APK's own
@@ -976,7 +1036,24 @@ GLES alike) has them on `GL_TEXTURE_2D`, on both hosts, and `native/hwbuffer.c` 
   `glGetActiveUniformsiv`; `AHardwareBuffer_sendHandleToUnixSocket`;
   `AndroidBitmap_getHardwareBuffer`.
 
+## An APK for another CPU
+
+An arm64-only APK on x86_64 Linux (or the reverse) starts, and fails at its first `System.loadLibrary`. That error used to say only that
+the library "is not in the APK", helpers hid it, and the last line suggested droidsim. `ElfLoader.otherAbiOnly` now
+adds which ABIs the APK has the library for, and what to use instead. It opens the APK (its splits, and the ABI splits `Splits` left out) at the first library that is in no folder of this ABI (so also for an app that probes for an optional one as it starts), and
+takes no lock: `refusal` asks on the crashing thread while another may hold the class's in a JNI_OnLoad.
+- Said when it happens, once a run (`KnownGaps.note`, so the lines after the exit and a native crash's summary have it too), as the app may catch the error.
+- On the exit line (`refusal`) when the crash names such a library, even one the app never asked for (SoLoader finds no file and throws), or is HotSpot's
+  error for a native method of the app's (not the framework's) without a body after such a failure. A library refused for another reason keeps its own (`refused` and `absent` are apart). Any other crash, another library that does not load too, is not blamed on it.
+- `EngineHint` is silent, by the message (`OTHER_ABI`): Main and Host have a copy of the classes each. Not checked: whether droidsim translates ARM code on x86_64.
+- Checked by `check-exit-statuses.sh` 9 (Mac), `split-fixture-check.sh` and ci-smoke's `crash-abi` (an arm64-only APK in the amd64 image).
+  Not done: a library that native code itself `dlopen`s, whose `dlerror` is the plain one.
+
 ## Checking an APK before launch
+
+`--json` has `schema`, a `verdict` (the worst finding's status) and `fallbacks` codes on each likely blocker (`compat.py` `FALLBACKS`: a new
+level-2 check needs a row); `--check` exits 3 on one. The verdict is no more than the findings: the test app is a "likely blocker" on a Mac
+for one fixture library it never needs to start.
 
 On a Mac `scripts/compat.py` asks `gles.sh` for the OpenGL ES library a launch would use and says so for Flutter and any library that imports `egl*` (`glesLibrary` in `--json`);
 `vk*` imports are a finding of their own. It estimates HostOs.apkAbi from Python's machine architecture (a translated Python may

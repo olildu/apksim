@@ -38,6 +38,8 @@ Drive the app by hand, from scripts or with `adb`. Run Compose, Espresso and UiA
 apksim --instrument app-debug-androidTest.apk app-debug.apk
 ```
 
+On Windows, run the Linux image through Docker Desktop with `apksim.ps1` (headless runs, tests, and `serve` in a browser): see [docs/windows.md](docs/windows.md).
+
 The first launch builds a startup cache in the background. See the [quick start](https://apksim.dev/latest/quickstart/), [installation options](https://apksim.dev/latest/installation/) and [Linux image](https://apksim.dev/latest/linux-and-docker/) for CI.
 
 ## Speed up Android tests in CI
@@ -102,6 +104,7 @@ Save the moments before a bug in an <code>.apkrec</code> file. Inspect taps, log
 
 ### More workflows
 
+- Render [real Android WebViews](https://apksim.dev/latest/limitations/#webview-pages) on Apple Silicon Macs (WKWebView) and in the Linux Docker image (WebKitGTK) — with JavaScript, `@JavascriptInterface`, cookies, history, touches, typing, `shouldInterceptRequest`, and accessibility tree support.
 - Run [several apps in one window](https://apksim.dev/latest/multi-app/) with `apksim os`. Test activities, services, broadcasts and content providers across processes.
 - [Record HTTP traffic](https://apksim.dev/latest/network/) to HAR, replay it offline or simulate latency and packet loss.
 - [Crawl an APK](https://apksim.dev/latest/crawl/) to map screens, compare builds and find regressions.
@@ -157,7 +160,7 @@ Read [system design](https://apksim.dev/latest/system-design/) and [how it was b
 Use a real device for release verification. Check the [compatibility guide](https://apksim.dev/latest/limitations/) before relying on device-specific behavior.
 
 - All apps run on Android 17. Play Services are absent, and apksim simulates the camera and sensors. Flutter apps run on Apple Silicon Macs as an early version, once `apksim gles install` has fetched the OpenGL ES library they draw with (or with the Android SDK's emulator installed) and in the Linux image.
-- Each app has [one process](https://apksim.dev/latest/limitations/#one-process-per-app). Activities, services and receivers share statics and native libraries even when declared with `android:process`. Providers declared in a separate process are skipped.
+- Each app has [one process](https://apksim.dev/latest/limitations/#one-process-per-app) by default. Activities, services and receivers share statics and native libraries even when declared with `android:process`. Providers declared in a separate process are skipped. `--processes declared` runs them apart, but for activities.
 - Native libraries must match the host ABI. On Apple Silicon, use `arm64-v8a` and generally 16 KB page alignment.
 - Split APKs can run from a `.apks`, `.xapk` or `.apkm` archive or a folder of APKs. Isolated splits and on-demand delivery are unsupported.
 

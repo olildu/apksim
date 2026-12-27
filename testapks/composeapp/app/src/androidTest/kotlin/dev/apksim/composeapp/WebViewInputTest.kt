@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.os.SystemClock
 import android.text.InputType
 import android.view.InputDevice
@@ -465,6 +466,48 @@ class WebViewInputTest {
     assertEquals("no tap", "", log())
   }
 
+  /** Continuous >60 Hz scrolling must not starve the 60 Hz snapshot timer and freeze the picture until scrolling stops. */
+  @Test fun aPageStillDrawsDuringFastScrolling() = page(
+      "<div style='height:400px;background:#ff0000'></div><div style='height:5000px;background:#0000ff'></div>") {
+    val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    fun sample(): Int = onMain {
+      val sampleY = minOf((100 * density).toInt(), web.height / 2)
+      val canvas = Canvas(bitmap)
+      canvas.translate(-(web.scrollX + web.width / 2).toFloat(), -(web.scrollY + sampleY).toFloat())
+      web.draw(canvas)
+      bitmap.getPixel(0, 0)
+    }
+    try {
+      waitFor("initial red frame") {
+        val c = sample()
+        Color.red(c) > 220 && Color.blue(c) < 30
+      }
+      var sawBlue = false
+      var last = 0
+      val deadline = System.nanoTime() + 2_000_000_000L
+      var step = 0
+      while (System.nanoTime() < deadline) {
+        val y = ((500 + (step++ % 150) * 8) * density).toInt()
+        last = onMain {
+          web.scrollTo(0, y)
+          val sampleY = minOf((100 * density).toInt(), web.height / 2)
+          val canvas = Canvas(bitmap)
+          canvas.translate(-(web.scrollX + web.width / 2).toFloat(), -(web.scrollY + sampleY).toFloat())
+          web.draw(canvas)
+          bitmap.getPixel(0, 0)
+        }
+        if (Color.blue(last) > 220 && Color.red(last) < 30) {
+          sawBlue = true
+          break
+        }
+        Thread.sleep(6)
+      }
+      assertTrue("picture stayed frozen while scrolling faster than 60 Hz (last rgb=${Color.red(last)},${Color.green(last)},${Color.blue(last)} after $step steps)", sawBlue)
+    } finally {
+      bitmap.recycle()
+    }
+  }
+
   private fun rest(read: () -> Double): Double {
     var last = -1.0
     waitFor("rest") { val now = read(); pace(150); (now == last).also { last = now } }
@@ -561,6 +604,18 @@ class WebViewInputTest {
     drag(100f, 300f, 100f, 50f)
     assertEquals("nothing to scroll", 0, scrollY())
     assertFalse(onMain { web.canScrollVertically(1) })
+  }
+
+  /** A tap inside a wrap_content WebView still produces a real click even though the layout viewport is 1 CSS px tall. */
+  @Test fun aViewWithThePagesHeightTakesTaps() = page(
+      "<button id=b style='position:absolute;left:20px;top:120px;width:160px;height:60px'>go</button><div style='height:400px'></div>",
+      setUp = {
+        (it.web.parent as ViewGroup).removeView(it.web)
+        it.setContentView(FrameLayout(it).apply { addView(it.web, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) })
+      }) {
+    js("document.getElementById('b').addEventListener('click', e => say('clicked:' + e.isTrusted))")
+    tap(100f, 150f)
+    assertEquals("clicked:true", log())
   }
 
   /** A page that shows a dialog of its own keeps what is behind it still; an app may move it all the same. */

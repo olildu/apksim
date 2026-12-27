@@ -27,6 +27,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 colour and tap count per level) over what is running, and its "Deeper" stacks another, for stack checks;
 `apksim-qa://home|item|late` opens it through the alias `.QaLinks`, whose filter has DEFAULT without BROWSABLE, `apksim-qa://web` with both,
 and `apksim-qa://nodefault` has neither, so nothing may open it (`adb-check.py`, issue 1046);
+`apksim://taps` (`TapsActivity`, plain views) counts taps and long presses on three buttons and shows Settings.System
+`show_touches` as an app reads it ("unset" until written), for Show taps (`debug taps`; `scripts/show-taps-check.py`);
 `apksim://floating` a dialog-themed `FloatingActivity`; `apksim://floating-tall[?bars=hide]` a floating, translucent,
 dimming WRAP_CONTENT window with a list taller than the display (`FloatingTallActivity`, issue 506; `ci-smoke.sh` checks its size);
 `apksim://bottomsheet?kind=material|compose|plain[&rows=N]` (`BottomSheetActivity`) a bottom sheet over a screen that counts taps
@@ -34,7 +36,7 @@ behind it: Material Components' BottomSheetDialog (the test app's only use of th
 framework Dialog with BOTTOM gravity (`ci-smoke.sh` checks it ends at the navigation bar); its sheet has a "Count" button; `--feature dev.apksim.testapp.launch_overlay` has its
 Application add an empty 0x0 overlay window before any activity, and `--feature dev.apksim.testapp.frame_monitor` has it post a
 frame callback that posts itself again for as long as it lives, as performance SDKs do (`ci-smoke.sh`: the first frame still comes with either). `snapshots/` has its screenshot-test specs
-  (`spec.json`: 5 screens × 16 combinations; `ci.json`, the CI's). Build with `./gradlew :app:assembleDebug` inside it. `apksim://touches` is a pad whose text is the touches it received (`adb-check.py`, `PinchTest`). Its `uiserver` module is an instrumentation-only APK, a
+  (`spec.json`: 5 screens × 16 combinations; `ci.json`, the CI's). Build with `./gradlew :app:assembleDebug` inside it. `apksim://touches` is a pad whose text is the touches it received (`adb-check.py`, `PinchTest`). `ContainersActivity` (reached from Settings > Containers) holds a label inside a layout with `importantForAccessibility=no` (`maestro-containers-check.py`). Its `uiserver` module is an instrumentation-only APK, a
   tool's on-device server in miniature, for `scripts/adb-check.py` (`./gradlew :uiserver:assembleDebug`). Its `peer` module
   (`dev.apksim.peer`, plain views, no libraries) is a second app for cross-app activities: an exported ANSWER activity that
   shows the question it was asked and answers or declines (a request with a `token` extra is answered with that token,
@@ -74,9 +76,13 @@ frame callback that posts itself again for as long as it lives, as performance S
 The `minified` build type (`:app:assembleMinified`, `app/minified-rules.pro`) is the release build through R8 with the
 debug signing key: the only build here whose Compose classes are renamed (`scripts/ui-inspect-check.py --minified`).
 
+`MediaStoreTest.selectionsSortOrdersAndLimits` skips the shared folder cleanup. It scopes Downloads queries and the
+collection delete to a fresh relative path and the IDs it inserted. The delete must leave both a text file in that
+folder and a one-byte `b2.bin` in another folder intact. The test cleans up by item URI even on failure.
+
 ## The WebView tests
 `WebViewPageTest`, `WebViewFilesTest`, `WebViewInputTest`, `WebViewInterceptTest`, `WebViewLocalhostTest`, `WebViewNavigationTest`, `WebViewTreeTest` and `WebViewNetworkTest` in `src/androidTest` skip themselves without the `-e` arguments
-`scripts/webview-check.py` gives them: they need a Mac's WebKit, and the last the servers of `scripts/webview-fixture.py`. `noNetworkForAnyAddress` and `noNetworkWhereTheAppMayAnswer` need an app
+`scripts/webview-check.py` gives them (CI's Linux WebView run in `scripts/ci-tests.sh` gives them for all but `WebViewNetworkTest` and four video and part tests): they need a Mac's WebKit or the Linux image's WebKitGTK, and the last the servers of `scripts/webview-fixture.py`. `noNetworkForAnyAddress` and `noNetworkWhereTheAppMayAnswer` need an app
 without the INTERNET permission; the check makes one of the test app by changing that name in its binary manifest.
 
 ## The Android upgrade suite
@@ -97,6 +103,12 @@ so a failure on a newer runtime is either the platform's change (look it up in t
   bars, and fail with `--status-bar on --nav-bar gesture`.
 
 ## Test APKs
+- `testapks/vpn-fixture` runs a Java `VpnService` packet loop and relays UDP through a protected socket or the
+  app's UID bypass. It declares the service in `:vpn` so `scripts/vpn-live-check.sh` can also check the VPN opt-out
+  with `--processes declared` (app-processes.md). Its `build.sh` rebuilds the committed APK.
+- `testapks/access-fixture` declares an overlay permission, an accessibility service and a second one without the
+  required bind permission. Guide shows the public checks and result and resume counts, can stay up in PiP, and
+  asks for CAMERA. Rebuild the committed APK with its build.sh (SDK 36).
 - `testapks/result-fixture` runs the host activity stack through an opaque return, cancellation, a dialog, a
   finish in onCreate, a nested return where the caller finishes in its callback, and a child that finishes while
   an `AlertDialog` still holds window focus. It changes the result and its extras after finish. Run `scripts/check-activity-results.py`
@@ -148,9 +160,15 @@ so a failure on a newer runtime is either the platform's change (look it up in t
   whose application names its process and a test APK (one class, on the runtime's JUnit); all three are committed.
   `expected.txt` has what a device gives, from the platform's documentation: not compared with an emulator yet.
   `scripts/manifest-fixture-check.sh`.
+- `testapks/back-fixture`: an app not opted in to platform back (targetSdk 28), its launcher activity with an
+  AutoCompleteTextView's dropdown open (its onKeyPreIme logs the Back it gets), and a `Second` activity opted in by its own
+  attribute, with an onBackPressed override. Its `build.sh` makes `back-fixture.apk`, committed. `scripts/back-fixture-check.sh`.
 - `testapks/replaced-class-fixture`: an activity each for GLSurfaceView, VideoView, ActivityGroup and TabActivity, one
   with its own EGL code on a SurfaceView, one that checks what TextureViews and SurfaceViews show of it, one that notes what a SurfaceView's callbacks hear, one that plays a movie with each rotation into both kinds of view, and a test APK that uses three of them in a test run and waits for idle while a thread draws into a TextureView; both APKs are committed.
   `scripts/replaced-class-check.sh` (robolectric-overrides.md "Replaced shadows").
+- [Notification permission probe](../../testapks/notification-permission/README.md) (#1016): an unsigned target-33
+  app requests permission and posts once. Its `check.py` compares the callback, enabled state, active notification
+  and simulator listing on fresh allow and deny runs. Android API 32 and 33 comparisons are still open.
 - `testapks/push-fixture`: a receiver for `push` that logs how important its process is, asked on a worker thread as a push
   library does, and posts a notification whose tap starts an activity, a broadcast or a service. Built by its `build.sh`,
   the APK committed. `scripts/push-check.py` (control-commands.md, `notifications`).
@@ -170,6 +188,12 @@ so a failure on a newer runtime is either the platform's change (look it up in t
 - `testapks/picture-fixture`: a TextureView with a new picture only when asked, on a scrolling page under two views that blur
   it; `picturefixture://go?do=STEP&n=N` takes a step N times. Built by its `build.sh`, the APK committed.
   `scripts/picture-check.py` (rendering.md, the same section as the next one).
+- `testapks/glframe-fixture`: a TextureView that a thread draws with EGL, frame K in one colour, so a picture says which
+  frame it shows; `glframefixture://go?do=STEP&n=N` draws frames, runs, resizes, sets `EGL_BUFFER_PRESERVED`, destroys the
+  surface or the context first, reads with `getBitmap` immediately after bursts of swaps, races it with closing and reopening
+  in one context, replaces the context on the same surface,
+  and starts again with OpenGL ES 1, 2 or 3. Built by its `build.sh`, the APK committed.
+  `scripts/kept-frame-check.py` (rendering.md "Window surfaces").
 - `testapks/shadow-fixture`: twelve cards that never change and a dot that moves for ever above them;
   `shadowfixture://show?shadow=S&layer=true` picks the shadow (`none`, `elevation`, `roundrect`, `path`) and puts the cards in a
   hardware layer. Built by its `build.sh`, the APK committed. `scripts/shadow-check.py` (rendering.md "What HWUI's CPU pipeline drew again").
@@ -257,4 +281,7 @@ See the fixture README for commands.
 `LifeActivity` shows the callbacks it got as letters, and `OtherActivity` has a task affinity of its own (wear-home.md).
 `WeatherActivity` shows a watch's weather (wear-weather.md).
 `CounterTile`, `ClockTile`, `BrokenTile` and `DeepTile` are its tiles (wear-tiles.md).
-`EagerTile` is one more, which asks for an update of itself in every request.
+`EagerTile` is one more, which asks for an update of itself in every request. All of it is one button.
+`testapks/wearapp/watchface` is a second app of the same build, for what a watch face and its complications need: androidx.wear.watchface and
+com.google.android.support:wearable, which `ButtonsActivity` uses, have classes of the same names. `CountComplication`, `ClockComplication` and
+`BrokenComplication` are its complications (wear-complications.md); `OldComplication`, of the older library, is in the first app.

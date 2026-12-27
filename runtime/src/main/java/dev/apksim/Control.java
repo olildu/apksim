@@ -17,7 +17,7 @@ import java.util.concurrent.CountDownLatch;
  */
 final class Control {
   /** A command waiting to run on the Android main thread. */
-  static final class Pending {
+  static class Pending {
     final String[] args;
     private final CountDownLatch done = new CountDownLatch(1);
     private String result = "ok";
@@ -130,6 +130,11 @@ final class Control {
         if (args[0].equals("fwdwatch")) {
           // fwdwatch: this connection is the link by which the beam agent sends forward rules' requests (dev.apksim.net.ForwardLink).
           dev.apksim.net.ForwardLink.serve(in, out);
+          return;
+        }
+        if (args[0].equals("logwatch")) {
+          // logwatch: this connection becomes the app's log, a line each (LogWatch).
+          LogWatch.serve(in, out);
           return;
         }
         if (args[0].equals("hostwatch")) {

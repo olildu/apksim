@@ -64,13 +64,6 @@ static int s_setpriority(int which, id_t who, int priority) {
   errno = before;
   return 0;
 }
-static int s_system_property_get(const char *n, char *v) {
-  if (v) v[0] = 0;
-  return 0;
-}
-static void *s_system_property_find(const char *n) { return NULL; }
-// No property is found, so a caller has no prop_info to read: the readers take the NULL it should not pass them.
-static void s_system_property_read_callback(const void *pi, void (*cb)(void *, const char *, const char *, unsigned), void *cookie) {}
 static int s_api_level(void) { return 37; }
 static void s_set_abort_message(const char *m) { dprintf(bionic_log_fd(), "F/libc: %s\n", m); }
 static void s_noop(void) {}
@@ -234,11 +227,6 @@ static char *s_setlocale(int category, const char *name) {
 }
 static void *s_newlocale(int mask, const char *name, void *base) { return newlocale(LC_ALL_MASK, name, base); }
 
-static int s_system_property_read(const void *pi, char *name, char *value) {  // ../bionic.c's
-  if (name) name[0] = 0;
-  if (value) value[0] = 0;
-  return 0;
-}
 static const char *s_getprogname(void) { return program_invocation_short_name; }
 
 // Fortify checks glibc does not have.
@@ -803,6 +791,12 @@ static void know_modules(void) {
   static Module *newest;  // a module is never unloaded once it has run, and a new one goes to the front
   Module *first = elf_modules();
   if (first == __atomic_load_n(&newest, __ATOMIC_ACQUIRE)) return;
+  // A handler that runs here and walks the stack (a library's own rt_sigaction reaches the kernel) would wait for the lock
+  // that its thread holds, or for libgcc's: it runs after. The JVM needs the faults.
+  sigset_t held, before;
+  sigfillset(&held);
+  sigdelset(&held, SIGSEGV), sigdelset(&held, SIGBUS), sigdelset(&held, SIGFPE), sigdelset(&held, SIGILL);
+  pthread_sigmask(SIG_BLOCK, &held, &before);
   pthread_mutex_lock(&lock);
   first = elf_modules();
   for (Module *m = first; m && m != newest; m = m->next) {
@@ -823,6 +817,7 @@ static void know_modules(void) {
   }
   __atomic_store_n(&newest, first, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&lock);
+  pthread_sigmask(SIG_SETMASK, &before, NULL);
 }
 
 // The exceptions that this unwinder has raised on this thread and that are not over, the newest last: a cleanup may raise and
@@ -1009,8 +1004,7 @@ static const Entry table[] = {
     // By address, for the same reason: dlsym finds the plain symbol.
     E("sscanf", sscanf), E("vsscanf", vsscanf), E("swscanf", swscanf), E("vswscanf", vswscanf), E("scanf", scanf), E("vscanf", vscanf),
     E("wscanf", wscanf), E("vwscanf", vwscanf), E("vfwscanf", s_vfwscanf), E("syslog", s_syslog), E("vsyslog", s_vsyslog), E("eglGetCurrentContext", s_null),
-    E("__system_property_get", s_system_property_get), E("__system_property_find", s_system_property_find), E("__system_property_read_callback", s_system_property_read_callback),
-    E("__system_property_read", s_system_property_read), E("getprogname", s_getprogname), E("pthread_atfork", s_zero),
+    E("getprogname", s_getprogname), E("pthread_atfork", s_zero),
     E("android_get_device_api_level", s_api_level), E("android_set_abort_message", s_set_abort_message),
     E("android_fdsan_exchange_owner_tag", s_noop), E("android_fdsan_close_with_tag", close), E("android_fdsan_get_owner_tag", s_zero),
     E("__android_log_print", s_log_print), E("__android_log_vprint", s_log_vprint), E("__android_log_write", s_log_write),

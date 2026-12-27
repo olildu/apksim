@@ -2001,7 +2001,10 @@ final class Session {
           }
         });
       }
-      if (serve.beam) beamCaches();
+      if (serve.beam) {
+        keepBeamRecordings();
+        beamCaches();
+      }
       instancePid = -1;
       adbPort = 0;
       firstFrameMillis = -1;
@@ -3334,38 +3337,74 @@ final class Session {
    */
   Path recording(String rid) {
     if (!rid.matches("[0-9a-f]{12}") || !recordings.contains(rid)) return null;
+    java.nio.file.LinkOption nf = java.nio.file.LinkOption.NOFOLLOW_LINKS;
     Path kept = keptRecDir().resolve(rid + ".apkrec");
-    if (Files.isRegularFile(kept, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return kept;
+    if (Files.isRegularFile(kept, nf)) return kept;
     Path d = recDir();
-    if (d == null) return null;
+    if (d == null) return Files.isRegularFile(kept, nf) ? kept : null;
     if (!serve.beam) {
       Path f = d.resolve(rid + ".apkrec");
-      return Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? f : null;
+      return Files.isRegularFile(f, nf) ? f : null;
     }
-    return copyOut(d, rid + ".apkrec") ? kept : null;
+    return copyOut(d, rid + ".apkrec", false) ? kept : null;
   }
 
   private final java.util.Set<String> failedCopies = java.util.concurrent.ConcurrentHashMap.newKeySet();
-  private final java.util.Set<String> copying = java.util.concurrent.ConcurrentHashMap.newKeySet();
-  private static final java.util.concurrent.atomic.AtomicInteger COPIERS = new java.util.concurrent.atomic.AtomicInteger();
+  private final java.util.Map<String, CompletableFuture<Boolean>> copying = new java.util.concurrent.ConcurrentHashMap<>();
+  private static final java.util.concurrent.Semaphore COPIERS = new java.util.concurrent.Semaphore(4);
+
+  private static boolean awaitCopy(CompletableFuture<Boolean> existing) {
+    try {
+      return Boolean.TRUE.equals(existing.get(30, TimeUnit.SECONDS));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (Exception e) {
+      return false;
+    }
+  }
 
   /** Copies one recording out of a beam instance's folder into the agent's own, never following a link. */
-  private boolean copyOut(Path dir, String name) {
+  private boolean copyOut(Path dir, String name, boolean waitForSlot) {
     java.nio.file.LinkOption nf = java.nio.file.LinkOption.NOFOLLOW_LINKS;
+    Path kept = keptRecDir().resolve(name);
+    if (Files.isRegularFile(kept, nf)) return true;
+    if (failedCopies.contains(name)) return false;
+    CompletableFuture<Boolean> existing = copying.get(name);
+    if (existing != null) return awaitCopy(existing);
+    Path parent = dir.getParent();
     Path f = dir.resolve(name);
-    if (failedCopies.contains(name) || Files.isSymbolicLink(dir) || !Files.isRegularFile(f, nf)) return false;
+    if ((parent != null && Files.isSymbolicLink(parent)) || Files.isSymbolicLink(dir) || !Files.isRegularFile(f, nf)) {
+      return Files.isRegularFile(kept, nf);
+    }
     // Java cannot open without blocking, so a worker stuck on a pipe cannot be stopped. Each worker holds one of a few
     // slots until it has really finished (not until its caller gave up), one recording is copied by one worker at a
-    // time, and a recording whose copy timed out is not tried again.
-    if (!copying.add(name)) return false;
-    boolean slot = false;
-    for (int n = COPIERS.get(); n < 4 && !slot; n = COPIERS.get()) slot = COPIERS.compareAndSet(n, n + 1);
+    // time, and a recording whose copy timed out is not tried again. Callers racing an in-flight copy wait for it so a
+    // restart or shutdown never discards the source before the copy lands in keptRecDir().
+    CompletableFuture<Boolean> own = new CompletableFuture<>();
+    existing = copying.putIfAbsent(name, own);
+    if (existing != null) return awaitCopy(existing);
+    if (Files.isRegularFile(kept, nf)) {
+      copying.remove(name, own);
+      own.complete(true);
+      return true;
+    }
+    boolean slot;
+    try {
+      slot = waitForSlot ? COPIERS.tryAcquire(5, TimeUnit.SECONDS) : COPIERS.tryAcquire();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      slot = false;
+    }
     if (!slot) {
-      copying.remove(name);
+      copying.remove(name, own);
+      own.complete(false);
       return false;
     }
     Path tmp = null;
     CompletableFuture<Void> job = null;
+    boolean ok = false;
+    boolean deferredCleanup = false;
     try {
       Files.createDirectories(keptRecDir());
       Path t = Files.createTempFile(keptRecDir(), ".copy", ".tmp");
@@ -3378,28 +3417,42 @@ final class Session {
           throw new java.io.UncheckedIOException(e);
         }
       }, r -> Thread.ofVirtual().start(r));
-      job.whenComplete((v, e) -> {
-        COPIERS.decrementAndGet();
-        copying.remove(name);
-        if (cancelled.get()) {
-          try {
-            Files.deleteIfExists(t);
-          } catch (IOException ex) {
-            // left for the sweep
-          }
-        }
-      });
+      job.whenComplete((v, e) -> COPIERS.release());
       try {
         job.get(30, TimeUnit.SECONDS);
       } catch (java.util.concurrent.TimeoutException e) {
         failedCopies.add(name);
         cancelled.set(true);
+        deferredCleanup = true;
+        job.whenComplete((v, ex) -> {
+          copying.remove(name, own);
+          try {
+            Files.deleteIfExists(t);
+          } catch (IOException ignored) {
+            // left for the sweep
+          }
+        });
+        return false;
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        cancelled.set(true);
+        deferredCleanup = true;
+        job.whenComplete((v, ex) -> {
+          copying.remove(name, own);
+          try {
+            Files.deleteIfExists(t);
+          } catch (IOException ignored) {
+            // left for the sweep
+          }
+        });
         return false;
       } catch (Exception e) {
         Files.deleteIfExists(t);
-        return false;
+        ok = Files.isRegularFile(kept, nf);
+        return ok;
       }
-      Files.move(t, keptRecDir().resolve(name), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      Files.move(t, kept, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      ok = true;
       return true;
     } catch (IOException e) {
       if (tmp != null) {
@@ -3409,26 +3462,46 @@ final class Session {
           // left for the sweep
         }
       }
-      return false;
+      ok = Files.isRegularFile(kept, nf);
+      return ok;
     } finally {
-      if (job == null) {
-        COPIERS.decrementAndGet();
-        copying.remove(name);
-      }
+      if (job == null) COPIERS.release();
+      if (!deferredCleanup) copying.remove(name, own);
+      own.complete(ok);
     }
   }
 
   /** After a beam instance exits: its recordings from the sandbox's out folder to the logs folder (copied, links refused). */
   private void keepRecordings() {
     claimCrashBundle();
-    Path d = serve.beam ? recDir() : null;
-    if (d != null && !Files.isSymbolicLink(d) && Files.isDirectory(d, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-      for (String rid : recordings) copyOut(d, rid + ".apkrec");
-    }
+    keepBeamRecordings();
     // A bundle the agent could not copy out is not offered: the folder it is in goes with the instance.
     if (serve.beam && crashRec != null && !Files.isRegularFile(keptRecDir().resolve(crashRec + ".apkrec"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
       recordings.remove(crashRec);
       crashRec = null;
+    }
+  }
+
+  /** Copies every saved recording out of a beam instance's folder before it is moved and discarded. */
+  private void keepBeamRecordings() {
+    Path d = serve.beam ? recDir() : null;
+    java.nio.file.LinkOption nf = java.nio.file.LinkOption.NOFOLLOW_LINKS;
+    if (d == null || (d.getParent() != null && Files.isSymbolicLink(d.getParent())) || Files.isSymbolicLink(d) || !Files.isDirectory(d, nf)) {
+      return;
+    }
+    // A stopping or restarting thread may already be interrupted (e.g. endInstance after a tab closed): clear the flag
+    // across the copy loop so one interrupt does not abort every remaining recording, then restore it on return.
+    boolean wasInterrupted = Thread.interrupted();
+    try {
+      for (String rid : recordings) {
+        String name = rid + ".apkrec";
+        if (!copyOut(d, name, true) && Files.isRegularFile(d.resolve(name), nf)) {
+          logLine("[beam] could not keep recording " + rid + " before discarding the instance's folder");
+        }
+        if (Thread.interrupted()) wasInterrupted = true;
+      }
+    } finally {
+      if (wasInterrupted) Thread.currentThread().interrupt();
     }
   }
 
@@ -3441,6 +3514,7 @@ final class Session {
   private void claimCrashBundle() {
     Path d = recDir();
     if (d == null || !(serve.beam || serve.allowRec)) return;
+    if (serve.beam && (Files.isSymbolicLink(d.getParent()) || Files.isSymbolicLink(d))) return;
     Path f = d.resolve(crashRid + ".apkrec");
     if (!Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
     recordings.add(crashRid);
@@ -3492,7 +3566,7 @@ final class Session {
   /** What only a simulated device has (issue 626): refused in a device session, with a word on why. */
   static final java.util.Set<String> SIMULATOR_ONLY = java.util.Set.of("device", "viewport", "window", "camera", "sensor", "sysfs",
       "fold", "inspect", "rec", "keep", "appearance", "locale", "fontscale", "animscale", "permission", "audio", "video",
-      "rotary", "ambient", "detach", "attach", "handoff", "tile", "whs", "watch");
+      "rotary", "ambient", "detach", "attach", "handoff", "tile", "whs", "watch", "complication");
 
   /** The bridge's command line: this JVM's java and class path, which have DeviceBridge. */
   private List<String> deviceCommand(Path apk) throws IOException {
@@ -3539,7 +3613,7 @@ final class Session {
 
   /**
    * `shell ID LINE` from the tab: an `adb shell` command line run in the session's instance without an adb device, and
-   * answered `a {"id", "status", "out"}` (what it printed, at most 256 KB) or `a {"id", "error"}`. The line goes to the
+   * answered `a {"id", "status", "out"}` (what it printed, at most 256 KB, and `"truncated": true` when there was more) or `a {"id", "error"}`. The line goes to the
    * instance as base64 (`tabshell`), which decides what a limited one may be; at most four run at once, each on a
    * control connection of its own so that one that waits holds up no input.
    */
@@ -3574,9 +3648,10 @@ final class Session {
         w.flush();
         String r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8)).readLine();
         String[] f = r == null ? new String[0] : r.split(" ", -1);
-        if (f.length == 3 && f[0].equals("ok") && f[1].matches("-?[0-9]{1,10}")) {
+        boolean cut = f.length == 4 && f[3].equals("truncated");
+        if ((f.length == 3 || cut) && f[0].equals("ok") && f[1].matches("-?[0-9]{1,10}")) {
           String out = new String(java.util.Base64.getDecoder().decode(f[2]), StandardCharsets.UTF_8);
-          answer = head + ",\"status\":" + f[1] + ",\"out\":" + Http.q(out) + "}";
+          answer = head + ",\"status\":" + f[1] + ",\"out\":" + Http.q(out) + (cut ? ",\"truncated\":true}" : "}");
         } else {
           answer = head + ",\"error\":" + Http.q(r == null ? "the app ended" : r.startsWith("error: ") ? r.substring(7) : r) + "}";
         }
@@ -4213,7 +4288,7 @@ final class Session {
    * into it ("reopened": the same build; "copied": another build signed by the same key, as Android keeps an update's
    * data), else a new empty one ("new"). Another signer, or data that cannot be unpacked, starts it empty and keeps
    * nothing ("refused", "failed"), so what was kept stays as it was. Data restored from a hand-off (`restore=`) wins
-   * over what was kept, and is kept when it ends ("restored").
+   * over what was kept ("restored"). It still runs on that seed if the previous record cannot be read, but keeps nothing.
    */
   private void prepareKept(Path apk) {
     if (keepId == null) {
@@ -4236,7 +4311,8 @@ final class Session {
       } catch (IOException e) {
         launchSigners = List.of();  // only this build reopens it then
       }
-      KeptStore.Found f = seedSlot != null ? null : serve.kept.find(keepId, keepPkg);
+      // A restore already has its seed, but its save still needs a readable destination record.
+      KeptStore.Found f = serve.kept.find(keepId, keepPkg);
       if (seedSlot != null) state = "restored";
       else if (f == null) state = "new";
       else {
@@ -4256,7 +4332,9 @@ final class Session {
       }
     } catch (IOException | RuntimeException e) {
       state = "failed";
-      why = "its kept data could not be opened (" + e.getMessage() + "): it starts without it, and keeps nothing";
+      why = seedSlot != null
+          ? "it starts with the restored data, but changes will not be kept because the kept data could not be opened"
+          : "its kept data could not be opened (" + e.getMessage() + "): it starts without it, and keeps nothing";
       keepPkg = null;
     }
     if (keepPkg != null && seedSlot == null) {

@@ -125,6 +125,8 @@ final class Crashes {
    */
   private static void terminate() {
     Watchdog.stop();
+    // This thread never returns to the app. A pending interrupt would skip both the network drain and the wait for prior saves.
+    Thread.interrupted();
     try {
       FlightRecorder.crashed(lastCrash);  // before the scratch folder, which holds its checkpoints, goes
     } catch (Throwable ignored) {
@@ -152,9 +154,14 @@ final class Crashes {
       // Swept at the next launch.
     }
     try {
-      String refusal = lastCrash == null ? null : ElfLoader.refusal(lastCrash);
+      String refusal = null;
+      try {
+        if (lastCrash != null) refusal = ElfLoader.refusal(lastCrash);
+      } catch (Throwable ignored) {
+        // It may open the APK (out of memory): the exit line is said without it.
+      }
       Exits.log(10, "the app crashed (FATAL EXCEPTION above)" + (refusal == null ? "" : "; earlier, " + refusal));
-      String hint = lastCrash != null && ElfLoader.lacksGles(lastCrash) ? null : EngineHint.of(lastCrash);
+      String hint = lastCrash != null && ElfLoader.notApksims(lastCrash) ? null : EngineHint.of(lastCrash);
       if (hint != null) say(hint);
     } catch (Throwable ignored) {
       // Exits may not initialize (out of memory): the halt below must still run.

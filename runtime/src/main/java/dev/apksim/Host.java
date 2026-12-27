@@ -25,6 +25,7 @@ import android.window.OnBackInvokedCallback;
 import dev.apksim.gpu.GpuFallbacks;
 import dev.apksim.gpu.TrackedRuntimeShader;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -143,6 +144,19 @@ public class Host {
 
   /** The running Host, for UiAutomation's synchronous injection (see {@link #inputQueued}). */
   private static volatile Host current;
+  private Activity pendingGuide;
+
+  static boolean requestGuide(Activity activity) {
+    Host h = current;
+    if (h == null || h.stack.isEmpty() || h.stack.peek().get() != activity) return false;
+    h.pendingGuide = activity;
+    return true;
+  }
+
+  static boolean requestedGuide(Activity activity) {
+    Host h = current;
+    return h != null && h.pendingGuide == activity;
+  }
 
   /**
    * Activity.recreate() of one activity in a running instance (TestActivities.runRecreate): as the `recreate`
@@ -214,7 +228,7 @@ public class Host {
     Device.configured = true;
     DeviceControls.applyLaunchOptions();
     usePersistentDataDir(RuntimeEnvironment.getApplication());
-    if (Boolean.getBoolean("apksim.logcat")) org.robolectric.shadows.ShadowLog.stream = System.err;
+    if (Boolean.getBoolean("apksim.logcat")) AdbLog.showOn(System.err);
     // A phone or tablet has a status bar and gesture navigation, so the app gets their insets as on a device.
     DeviceControls.applySystemUi(Device.current());
     Timing.detail("host-setup");
@@ -341,13 +355,13 @@ public class Host {
             // of >40 ms made VelocityTracker see a stationary finger (#948). A drag holds on purpose.
             Drag swipe = replayed == null && drag != null && !drag.hold ? drag : null;
             lastInput = start;
-            if (scripted && cursorOn()) SimWindow.cursor(e);
+            if (scripted && cursorOn() && !TapSpots.on) SimWindow.cursor(e);  // show taps draws every finger itself
             if (e.type() == SimWindow.COMMAND) {
               menuCommand((int) e.x());
             } else if (e.type() == SimWindow.RESIZE) {
               FlightRecorder.input(e);
               controls.windowResized((int) e.x(), (int) e.y(), e.value() != 0);
-            } else if (e.type() == SimWindow.BACK && controls.backClosesKeyboard()) {
+            } else if (isBack(e) && controls.backClosesKeyboard()) {
               // Back put the software keyboard away; the app does not see it, but its IME insets change, so a replay
               // presses it too.
               FlightRecorder.input(e);
@@ -356,13 +370,13 @@ public class Host {
                   : scripted ? dispatch(e) : dispatch(e, windowAt, windowMissed);
               if (swipe != null && swipe.arrived && drag == swipe && !closed) {
                 SimWindow.Event up = nextInput(start, lastInput);
-                if (cursorOn()) SimWindow.cursor(up);
+                if (cursorOn() && !TapSpots.on) SimWindow.cursor(up);
                 closed = dispatch(up, swipe.at, List.of());
               }
-            } else if (e.type() == SimWindow.UP) {
-              controls.show();  // a click on the home or lock screen brings the app back
             } else {
-              closed = e.type() == SimWindow.CLOSE;
+              if (TapSpots.on) TapSpots.lift(e);  // of a touch the app had before it went away
+              if (e.type() == SimWindow.UP) controls.show();  // a click on the home or lock screen brings the app back
+              else closed = e.type() == SimWindow.CLOSE;
             }
           }
         }
@@ -513,6 +527,7 @@ public class Host {
         NativeVsync.clock(last, SystemClock.uptimeMillis());
         looperNanos += System.nanoTime() - looperStart - (hw.recordNanos - recordedBefore);  // recordIfRunning's part
         updateActivityStack();
+        pendingGuide = null;  // an unmatched PiP request (e.g. on Home) cannot pin a later Settings visit
         // Something started the app (perhaps an activity that is gone already): from here on it is as any launch.
         if (background && !AppInfo.noActivity() && (!stack.isEmpty() || lastFinished != null)) {
           background = false;
@@ -558,6 +573,7 @@ public class Host {
         emptySince = 0;
         lastFinished = null;  // only the exit line needs it, once nothing is left
         List<View> roots = rootViews();
+        hideLateWindows(roots);  // before anything draws or takes input this turn
         syncWindowPositions(roots);
         // A frame is drawn at a vsync (the Choreographer's, which this turn ran) or when none is pending (a window dirtied
         // outside a traversal: a TextureView's picture). Not on a turn between: input dispatched at a turn's start
@@ -645,7 +661,7 @@ public class Host {
     if (hostOwned) Watchdog.hold();
     if (startsActivity(cmd.args) || cmd.args[0].equals("restart")) Updates.stopAsked = false;
     try {
-      reply = runCommand(cmd.args);
+      reply = cmd instanceof RawScreencap shot && copyDisplay(shot) ? "ok" : runCommand(cmd.args);
     } catch (Crashes.AppCrash crash) {
       // App code threw in a transition the command ran: a crash, as on a device (below). Answered first, so the
       // client sees why (and, with -Dapksim.crashes=log, is not left waiting).
@@ -952,10 +968,13 @@ public class Host {
     if (v instanceof android.widget.ProgressBar p && p.isIndeterminate()
         && p.getIndeterminateDrawable() instanceof android.graphics.drawable.Animatable a && a.isRunning()) {
       String id = "";
-      try {
-        if (p.getId() != View.NO_ID) id = "#" + p.getResources().getResourceEntryName(p.getId());
-      } catch (RuntimeException e) {
-        // an id with no name
+      int viewId = p.getId();
+      if (Nodes.isResourceId(viewId)) {
+        try {
+          id = "#" + p.getResources().getResourceEntryName(viewId);
+        } catch (RuntimeException e) {
+          // an id with no name
+        }
       }
       int[] at = new int[2];
       p.getLocationOnScreen(at);
@@ -1040,6 +1059,7 @@ public class Host {
     if (dev.apksim.dex.Probes.ON) dev.apksim.dex.Probes.command(new String[] {"deps", "reset"});
     settledTreeRev = -1;
     start(name, intent);
+    controls.startedAnew();  // after start, which leaves a tile that is shown as if the tile had started it
     if (gridHz() < 120) postInputFrames = 4;
     if (Boolean.getBoolean("apksim.fastTransitions")) fastTransitionMs = 220;
     return "ok, " + AppInfo.activityClass(name);
@@ -1406,24 +1426,38 @@ public class Host {
     // ExoPlayer schedules work on its own looper. A still UI between pictures must not stall its clock.
     if (dev.apksim.video.VideoSurfaces.videoPlaying()) maxSleepMs = Math.min(maxSleepMs, 8L);
     long sleepMs = maxSleepMs - Math.max(0, elapsedMs);
+    ShadowLooperTimers.begin();  // before the next message is read: one posted after that is not in sleepMs
     Duration next = ((org.robolectric.shadows.ShadowPausedLooper) shadowOf(Looper.getMainLooper())).getNextScheduledTaskTime();
     if (!next.isZero()) sleepMs = Math.min(sleepMs, next.toMillis() - nowMs - elapsedMs);
     // A sensor listener on another looper runs when the clock reaches its tick, which only this loop moves.
     sleepMs = Math.min(sleepMs, Sensors.nextOtherLooperMs());
     if (waitUntil != null) sleepMs = Math.min(sleepMs, waitUntil.nextCheckMs());
     if (sleepMs < 3) return false;
+    // So does any other delayed message of another looper (ShadowLooperTimers); one posted from here on shortens the sleep.
+    long pollStart = System.nanoTime(), longestMs = sleepMs, latest = pollStart + sleepMs * 1_000_000L;
+    sleepMs = ShadowLooperTimers.sleepMs(latest);
+    if (sleepMs < 3) {
+      ShadowLooperTimers.awake();
+      return false;
+    }
     parked.set(true);
     // A wake that came after the loop's checks but before parked was set posted nothing: do not sleep through it.
-    if (wakeCount.get() != turnWakes) {
+    if (wakeCount.get() != turnWakes || ShadowLooperTimers.mainPosted()) {
       parked.set(false);
+      ShadowLooperTimers.awake();
       return true;
     }
-    FrameTimerClock.idle(sleepMs);
-    long pollStart = System.nanoTime();
+    FrameTimerClock.idle(longestMs);
     try {
-      ((org.robolectric.shadows.ShadowPausedLooper) shadowOf(Looper.getMainLooper())).poll(sleepMs);
+      var main = (org.robolectric.shadows.ShadowPausedLooper) shadowOf(Looper.getMainLooper());
+      // Shortened, it sleeps on rather than taking a turn: a turn moves the clock past the time of the message just posted.
+      // Not when anything else came too: a message for this queue, due or not, or a wake.
+      do main.poll(sleepMs);
+      while (ShadowLooperTimers.shortened() && !ShadowLooperTimers.mainPosted() && wakeCount.get() == turnWakes
+          && (sleepMs = ShadowLooperTimers.sleepMs(latest)) > 0);
     } finally {
       parked.set(false);
+      ShadowLooperTimers.awake();
       lastIdleSleepMs = Math.max(0L, (System.nanoTime() - pollStart) / 1_000_000L);
     }
     return true;
@@ -1433,7 +1467,10 @@ public class Host {
   static void wake() {
     wakeCount.incrementAndGet();
     android.os.Handler h = wakeHandler;
-    if (h != null && parked.compareAndSet(true, false)) h.post(NOTHING);
+    if (h != null && parked.compareAndSet(true, false)) {
+      h.post(NOTHING);
+      ShadowLooperTimers.endSleep();  // a sync barrier would hide NOTHING
+    }
     Thread t = mainThread;
     if (t != null) LockSupport.unpark(t);
   }
@@ -1462,7 +1499,7 @@ public class Host {
 
   private static boolean startsActivity(String[] a) {
     return a[0].equals("open") || a.length > 1 && (a[0].equals("system") && a[1].equals("deliver")
-        || a[0].equals("tile") && a[1].equals("show")
+        || a[0].equals("tile") && a[1].equals("show") || a[0].equals("complication") && a[1].equals("tap")
         || a[0].equals("notifications") && (a[1].equals("open") || a[1].equals("action")));
   }
 
@@ -1819,10 +1856,10 @@ public class Host {
     boolean fresh = Boolean.getBoolean("apksim.fresh") && !Restarts.restarted();
     // --avd-wipe ID: Android Studio's Wipe Data of the AVD this instance is (scripts/avd.sh). Every start passes the last
     // id; a slot whose record is another id still has the data from before the wipe.
+    Path wiped = avdWipeMarker(pkg, data);
+    if (avdWipeDue(wiped)) fresh = true;
     String wipe = System.getProperty("apksim.avdWipe");
-    Path wiped = wipe == null ? null : Path.of(System.getProperty("apksim.cacheRoot"), "avd-wipes", pkg,
-        System.getProperty("apksim.avdName", "avd") + "@" + data.getFileName());
-    if (wiped != null && (!Files.exists(wiped) || !Files.readString(wiped).equals(wipe))) fresh = true;
+    if (AppProcesses.other()) fresh = false;  // the app's default process is running on it
     if (fresh) Storage.clearDataDir(data);
     // The slot's /sdcard and Settings values (SlotDevice), before onCreate reads them, as a device has them at app start.
     SlotDevice.take(data, fresh, app);
@@ -1840,6 +1877,18 @@ public class Host {
     Path link = RuntimeEnvironment.getTempDirectory().getBasePath().resolve(pkg + "-dataDir");
     Storage.deleteTree(link);
     Files.createSymbolicLink(link, data);
+  }
+
+  /** The marker of a slot's --avd-wipe (the id of the last wipe it saw), or null without --avd-wipe. */
+  static Path avdWipeMarker(String pkg, Path slot) {
+    if (System.getProperty("apksim.avdWipe") == null) return null;
+    return Path.of(System.getProperty("apksim.cacheRoot"), "avd-wipes", pkg,
+        System.getProperty("apksim.avdName", "avd") + "@" + slot.getFileName());
+  }
+
+  /** True when this start wipes the slot: its marker is absent or holds another id than the one asked for now. */
+  static boolean avdWipeDue(Path wiped) throws IOException {
+    return wiped != null && (!Files.exists(wiped) || !Files.readString(wiped).equals(System.getProperty("apksim.avdWipe")));
   }
 
   private static void exit(int code, String reason) {
@@ -1880,7 +1929,10 @@ public class Host {
     Crashes.app(() -> {
       Class<? extends Activity> cls = Class.forName(className, true, Host.class.getClassLoader()).asSubclass(Activity.class);
       ActivityController<? extends Activity> top = stack.peek();
-      if (top != null && !stopped) top.pause();
+      if (top != null && !stopped) {
+        if (cls == SpecialAccessActivity.class && (intent.getFlags() & Intent.FLAG_ACTIVITY_NO_USER_ACTION) == 0) top.userLeaving();
+        top.pause();
+      }
       ActivityController<? extends Activity> c = AppTasks.start(intent, () -> Robolectric.buildActivity(cls, started));
       stack.push(c);
       Restarts.beforeCreate(className, started);
@@ -1911,18 +1963,68 @@ public class Host {
     // Only those hidden here are shown again: a dialog the app hid (Dialog.hide) stays hidden.
     for (View r : rootViews()) {
       if (r == decor || TestActivities.activityOf(r) != a) continue;
-      // A secondary window can have its own looper. Queue both hide and restore there, in order,
-      // and ignore delayed work if the view has since detached or acquired a different root.
-      // Before the first traversal View.getHandler() can still be null despite an assigned parent.
-      if (!(r.getParent() instanceof ViewRootImpl root)) continue;
-      android.os.Handler owner = org.robolectric.util.ReflectionHelpers.getField(root, "mHandler");
-      if (owner != null && owner.getLooper() != Looper.myLooper()) {
-        owner.post(() -> {
-          if (r.getParent() == root) setChildWindowVisible(r, visible);
-        });
-      } else {
-        setChildWindowVisible(r, visible);
+      setSecondaryWindowVisible(r, visible);
+    }
+  }
+
+  /**
+   * A secondary window (a dialog, a popup) shown or hidden on the looper that owns it: it can have its own looper, so
+   * the change is queued there, in order, and ignored if the view has since detached or acquired a different root.
+   * Before the first traversal View.getHandler() can still be null despite an assigned parent.
+   */
+  private static void setSecondaryWindowVisible(View r, boolean visible) {
+    setSecondaryWindowVisible(r, visible, false);
+  }
+
+  /**
+   * As above; with refocus, the topmost visible window then gets the focus (see hideLateWindows). On another looper the
+   * hide is posted asynchronously, so a sync barrier on that queue (a traversal in progress) cannot hold it back, and the
+   * focus is posted to the main looper after it: the focus is taken from a window that is still shown otherwise.
+   */
+  private static void setSecondaryWindowVisible(View r, boolean visible, boolean refocus) {
+    if (!(r.getParent() instanceof ViewRootImpl root)) return;
+    android.os.Handler owner = org.robolectric.util.ReflectionHelpers.getField(root, "mHandler");
+    if (owner != null && owner.getLooper() != Looper.myLooper()) {
+      android.os.Handler hide = refocus ? android.os.Handler.createAsync(owner.getLooper()) : owner;
+      hide.post(() -> {
+        if (r.getParent() == root) setChildWindowVisible(r, visible);
+        if (refocus) new android.os.Handler(Looper.getMainLooper()).post(ShadowSimWindowManagerImpl::focusTop);
+      });
+    } else {
+      setChildWindowVisible(r, visible);
+      if (refocus) ShadowSimWindowManagerImpl.focusTop();
+    }
+  }
+
+  /** The window list of the last loop turn, which hideLateWindows compares with the next. */
+  private static List<View> lastRoots = List.of();
+
+  /**
+   * A dialog or popup an app adds after its activity stopped (an answer that arrives late opens one) is hidden as the
+   * others were: setWindowVisible hides a stopped activity's windows only at the stop, so this one would show, take the
+   * focus and the touches over the activity in front. Looked at only when the window list changed. Not a toast, not a
+   * window of an application context (no activity), and not the activity's own decor, which arrange sets.
+   */
+  private static void hideLateWindows(List<View> roots) {
+    if (roots.equals(lastRoots)) return;
+    List<View> before = lastRoots;
+    lastRoots = new ArrayList<>(roots);
+    for (View r : roots) {
+      if (before.contains(r)) continue;
+      // Another looper is still adding it: ViewRootImpl.setView asks for a frame, which wakes this loop, before the view
+      // has its parent. Nothing could be hidden yet, so it stays new, and this loop comes back for it soon.
+      if (r.getParent() == null) {
+        lastRoots.remove(r);
+        new android.os.Handler(Looper.getMainLooper()).postDelayed(() -> {}, 1);
+        continue;
       }
+      Activity a = TestActivities.activityOf(r);
+      if (a == null || !isStopped(a) || a.getWindow() == null || a.getWindow().peekDecorView() == r) continue;
+      if (r.getLayoutParams() instanceof WindowManager.LayoutParams lp && lp.type == 2005) continue;  // TYPE_TOAST (deprecated name)
+      // A hidden window keeps the focus it took when it was added, and no window is then focused (the activity in front
+      // stays without it): the topmost visible window gets it, as windowsInOrder gives it after an arrangement. That is
+      // after the hide, which a dialog on another looper does itself, later.
+      setSecondaryWindowVisible(r, false, true);
     }
   }
 
@@ -2003,8 +2105,11 @@ public class Host {
     for (ActivityController<?> c : topFirst) {
       Activity a = c.get();
       if (a.isFinishing() || a.isDestroyed()) continue;  // finish() ends those
-      order.add(0, a);
-      int target = !shown ? 0 : first ? 2 : 1;
+      boolean guide = shadowOf(a) instanceof TestActivities.ShadowSimActivity sim
+          && sim.guide(order.size() == 1 && order.get(0) instanceof SpecialAccessActivity);
+      order.add(guide ? order.size() : 0, a);
+      boolean visible = shown || (guide && !backgrounded);
+      int target = !visible ? 0 : first ? 2 : 1;
       first = false;
       int now = state(a);
       if (onlyUp && target <= now) {
@@ -2012,11 +2117,11 @@ public class Host {
         continue;
       }
       moveTo(c, target);
-      if (shown) {
+      if (visible) {
         View decor = a.getWindow().peekDecorView();
         if (decor == null || decor.getViewRootImpl() == null) c.visible();
         setWindowVisible(a, true);
-        shown = seeThrough(a);
+        if (shown) shown = seeThrough(a);
       } else {
         setWindowVisible(a, false);
       }
@@ -2187,7 +2292,9 @@ public class Host {
   private void updateActivityStack() throws Exception {
     ShadowActivity.IntentForResult start;
     ActivityResults results = controls.results();
-    while ((start = nextStart()) != null) {
+    boolean forwards = AppProcesses.other();  // whose activities the app's default process starts
+    if (forwards) AppProcesses.forwardActivities();
+    while (!forwards && (start = nextStart()) != null) {
       Intent next = start.intent;
       ActivityController<? extends Activity> asking = stack.isEmpty() ? null : stack.peek();
       Activity requester = asking == null ? null : asking.get();
@@ -2224,6 +2331,12 @@ public class Host {
           }
           continue;
         }
+      }
+      if (SpecialAccess.handles(c, next.getAction())) {
+        Intent page = SpecialAccess.local(app, next);
+        start(page.getComponent().getClassName(), page);
+        if (forResult) results.started(stack.peek(), request);
+        continue;
       }
       if (!c.getPackageName().equals(System.getProperty("apksim.package"))) {
         if (SystemLink.startable(c)) {
@@ -2489,6 +2602,8 @@ public class Host {
     settledTreeRev = -1;
     FlightRecorder.input(e, now, missed);
     if (Updates.stopAsked && !stack.isEmpty() && e.type() != SimWindow.MOVE && e.type() != SimWindow.UP) Updates.stopAsked = false;  // the app is in use again
+    // Show taps: drawn above the app, the event goes on unchanged. A move of a further finger that is not down goes nowhere (below).
+    if (TapSpots.on && (e.type() != SimWindow.SECOND_MOVE || fingers.containsKey(fingerId(e)))) TapSpots.event(e);
     switch (e.type()) {
       case SimWindow.DOWN, SimWindow.MOVE, SimWindow.UP, SimWindow.CANCEL -> {
         dispatchTouch(e, now, missed);
@@ -2518,7 +2633,10 @@ public class Host {
         if (Boolean.getBoolean("apksim.fastTransitions")) fastTransitionMs = 220;
       }
       case SimWindow.KEY -> {
-        if (!controls.systemKey((int) e.value())) sendKey((int) e.value(), (int) e.x(), now);
+        // An unmodified Back goes the way the BACK case sends it, so a predictive-back app's callback gets it.
+        if (isBack(e) && dispatchPredictiveBack()) {
+          // Taken by the app's own callback.
+        } else if (!controls.systemKey((int) e.value())) sendKey((int) e.value(), (int) e.x(), now);
         if (gridHz() < 120) postInputFrames = 4;
         if (Boolean.getBoolean("apksim.fastTransitions")) fastTransitionMs = 220;
       }
@@ -2532,12 +2650,47 @@ public class Host {
     return false;
   }
 
-  /** Apps with predictive back never see the key: ViewRootImpl hands it to their top callback. */
+  /** Back as the window sends it: the BACK event, or an unmodified KEY of KEYCODE_BACK (`key BACK`). */
+  private static boolean isBack(SimWindow.Event e) {
+    return e.type() == SimWindow.BACK || e.type() == SimWindow.KEY && (int) e.value() == KeyEvent.KEYCODE_BACK && e.x() == 0;
+  }
+
+  /**
+   * Back (the BACK case and an unmodified KEY of KEYCODE_BACK) goes to the window's top callback. An app opted in gets
+   * its own; an app not opted in gets ViewRootImpl's compatibility callback, which re-sends the key through the input
+   * pipeline (ViewRootImpl's pre-IME stage, so onKeyPreIme runs), as a device does: the key must not skip it, so both
+   * cases call the callback here (scripts/back-fixture-check.sh).
+   *
+   * <p>ViewRootImpl$NativePreImeInputStage.doOnBackKeyEvent (android-all 17, javap): the key's ACTION_DOWN (repeat 0)
+   * calls {@code onBackStarted(new BackEvent(0, 0, 0, BackEvent.EDGE_NONE))} through the dispatcher, which calls it
+   * on an {@code OnBackAnimationCallback} only (not on the IME's), and its ACTION_UP calls {@code onBackInvoked}. Both
+   * go out in this turn: androidx's ComposePredictiveBackHandler buffers the gesture (a BUFFERED channel, its collector
+   * launched later) and a close after it keeps the buffer, so the collector sees the completed gesture. The IME's own
+   * callback is only invoked, as the framework does. The backEvent helper cannot make EDGE_NONE.
+   */
   private boolean dispatchPredictiveBack() {
     OnBackInvokedCallback top = topBackCallback();
     if (top == null) return false;
-    top.onBackInvoked();
+    backInvoked(top);
     return true;
+  }
+
+  /**
+   * Back to a callback as the framework gives it: an OnBackAnimationCallback gets onBackStarted (EDGE_NONE, the key's
+   * start) before onBackInvoked, except the IME's. Test runs use it too (TestActivities's key path).
+   */
+  static void backInvoked(OnBackInvokedCallback top) {
+    if (top instanceof android.window.OnBackAnimationCallback c && !imeBackCallback(top)) {
+      android.window.BackEvent start = new android.window.BackEvent(0, 0, 0, android.window.BackEvent.EDGE_NONE);
+      Crashes.app(() -> c.onBackStarted(start));
+    }
+    top.onBackInvoked();
+  }
+
+  /** The IME's back callbacks (android.view.ImeBackAnimationController, android.window.ImeBackCallbackProxy). */
+  private static boolean imeBackCallback(OnBackInvokedCallback c) {
+    String n = c.getClass().getName();
+    return n.equals("android.view.ImeBackAnimationController") || n.startsWith("android.window.ImeBackCallbackProxy");
   }
 
   /** Where a back gesture in progress goes (`backgesture start`): a platform callback, androidx's dispatcher, or null. */
@@ -2557,6 +2710,9 @@ public class Host {
    *       methods, as androidx does for the platform's events;
    *   <li>anything else gets a plain Back on commit.
    * </ul>
+   * An opted-in app's Back goes to its default callback, which does not call its onBackPressed override, so that
+   * override does not make {@code target=app} there. Without an opt-in, Back calls the override (or the window's
+   * dialog takes it).
    * Start answers where Back would go, for the system's own preview: {@code target=home} (no callback of the app's
    * takes it and the activity is the task's last: the task moves back), {@code activity} (an activity under it
    * appears), or {@code app} (the app handles it), with {@code animated=1} when the app gets the gesture's progress.
@@ -2589,7 +2745,8 @@ public class Host {
           // last activity back (or finishes an activity under which another one waits), unless the app overrides it
           // (a confirm-to-exit) or a window over the activity (a dialog) takes Back.
           appTakes = top != null && top != fallback && androidx == null && !isCompatBackCallback(top);
-          appTakes |= act != null && (overridesBack(act) || !isActivityWindowOnTop(act));
+          // An opted-in app's Back goes to the activity's default callback, which does not call onBackPressed.
+          appTakes |= act != null && (fallback == null && overridesBack(act) || !isActivityWindowOnTop(act));
         }
         if (backGestureCallback != null || backGestureDispatcher != null) postInputFrames = Math.max(postInputFrames, 4);
         String target = appTakes ? "app" : stack.size() <= 1 ? "home" : "activity";
@@ -2898,6 +3055,7 @@ public class Host {
     }
     float x2 = secondX(x1);
     float y2 = secondY(y1);
+    if (TapSpots.on) TapSpots.two(e.type(), x1, y1, x2, y2);
     if (e.type() == SimWindow.TOUCH2_DOWN) {
       dispatchTouch(new SimWindow.Event(SimWindow.DOWN, x1, y1, 0), now, List.of());
       if (touchTarget != null) touchTarget.dispatchTouchEvent(twoFingers(MotionEvent.ACTION_POINTER_DOWN, now, x1, y1, x2, y2));
@@ -3317,7 +3475,12 @@ public class Host {
     long start = System.nanoTime();
     h.hw.captureCommits(root);
     root.getViewTreeObserver().dispatchOnDraw();
-    h.hw.record(root);
+    dev.apksim.video.VideoSurfaces.unseenFrame = h.deferRaster();
+    try {
+      h.hw.record(root);
+    } finally {
+      dev.apksim.video.VideoSurfaces.unseenFrame = false;
+    }
     h.hw.recordNanos += System.nanoTime() - start;
   }
 
@@ -3452,10 +3615,22 @@ public class Host {
     return capAllowsFrame(lastRenderMs);
   }
 
+  /**
+   * -Dapksim.lazyRaster=true, and nothing shows the screen now: no window, stream, framewatch, recording (`record`, a flight
+   * recording's screen) or shared surface, which are all that take the frames HwRenderer presents. Frames are then
+   * recorded and not drawn; what asks for pixels (`shot`, a screenshot, a new stream) draws the last one then
+   * ({@link #flushRaster}).
+   */
   private boolean deferRaster() {
-    return !firstFrame && Boolean.getBoolean("apksim.lazyRaster")
+    return !firstFrame && Boolean.getBoolean("apksim.lazyRaster") && !MjpegRecorder.recording()
         && !SimWindow.displayAvailable() && !FrameStream.active() && !FlightRecorder.screen
         && !SharedSurface.active();
+  }
+
+  /** The same for a producer of pictures on its own thread (EglWindow), which then need not read each one. False without a Host (a test run). */
+  public static boolean unseen() {
+    Host h = current;
+    return h != null && h.deferRaster();
   }
 
   /** The screen as Host shows it (every window, dim and hidden windows as drawn), or null before a frame exists. Main thread. */
@@ -3667,6 +3842,16 @@ public class Host {
     }
     if (!corners.toString().equals("0,0,0,0")) b.append(" corners=").append(corners);
     return b.toString();
+  }
+
+  /** Keep adb's shot in queue order. A window can add system UI, so leave it to shot --display. */
+  private boolean copyDisplay(RawScreencap shot) {
+    if (SimWindow.displayAvailable()) return false;
+    flushRaster();
+    hw.withLatestFrame(pixels -> shot.copy(pixels, w, h, NativeBitmaps.bgra()));
+    if (shot.bytes == null) return false;
+    if (Boolean.getBoolean("apksim.verbose")) System.err.println("[apksim] screencap: direct RGBA " + w + "x" + h);
+    return true;
   }
 
   private void saveFrame(String path, boolean display, boolean raw) throws Exception {
@@ -4138,7 +4323,7 @@ public class Host {
       case "logcat" -> {
         // logcat on|off: the app's android.util.Log output to this process's stderr (Robolectric drops it otherwise).
         if (a.length > 1 && !a[1].matches("on|off")) return Answers.failed("usage: logcat on|off");
-        org.robolectric.shadows.ShadowLog.stream = a.length > 1 && a[1].equals("off") ? null : System.err;
+        AdbLog.showOn(a.length > 1 && a[1].equals("off") ? null : System.err);
         return "ok";
       }
       case "video" -> {
@@ -4230,9 +4415,10 @@ public class Host {
         long ahead = SystemClock.uptimeMillis() - clockBaseMs - (System.nanoTime() - clockBaseNanos) / 1_000_000L;
         // footprintMb: the process as the system counts it (Footprint), which Java's heap figure is a fraction of.
         long fp = Footprint.bytes();
-        return String.format("frames=%d heapUsedMb=%d footprintMb=%d cpuMs=%d pid=%d data=%s clockAheadMs=%d lastDown=%s inputMerged=%d gpuFallbacks=%d", frames,
+        return String.format("frames=%d heapUsedMb=%d footprintMb=%d cpuMs=%d pid=%d data=%s clockAheadMs=%d lastDown=%s inputMerged=%d gpuFallbacks=%d drawn=%d glFrames=%s", frames,
             (rt.totalMemory() - rt.freeMemory()) >> 20, fp < 0 ? -1 : fp >> 20, Footprint.cpuMs(),
-            ProcessHandle.current().pid(), dataDir, ahead, lastDown, inputMerged, GpuFallbacks.total());
+            ProcessHandle.current().pid(), dataDir, ahead, lastDown, inputMerged, GpuFallbacks.total(), hw.presented,
+            dev.apksim.video.EglWindow.counts());
       }
       case "redraw" -> {
         // Draws a frame now even if nothing changed (a frame stream that just started needs the current screen).

@@ -37,13 +37,22 @@ title: "Script and automate Android apps: control commands"
     scripts/ctl.py erase com.example.app                                     # wipe app data
     ```
 
+    For `erase`, use the exact package name shown by `apps`, including case. Quit all instances of that package first.
+
 === "Many instances at once (`fleet.py`)"
 
+    After building the test app’s debug APK, run this from the repository root to capture the Trips tab in 16 headless instances.
+
     ```bash
-    scripts/fleet.py 16 app.apk -- 'tap-text Trips' 'until 3000 Tokyo' 'shot /tmp/out.png'
+    (
+      shots=$(mktemp -d /tmp/apksim-fleet.XXXXXX) || exit 1
+      echo "Screenshots in $shots"
+      scripts/fleet.py 16 testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk -- \
+        'until 30000 Trips' 'tap-text Trips' 'until 5000 Trip note' "shot $shots/trips-{i}.png"
+    )
     ```
 
-    Launches `N` headless instances in parallel, drives each through the same script, and reports pass/fail status and memory usage. See [Parallel runs](parallel.md).
+    Each run creates a fresh directory under `/tmp` and prints its path. `fleet.py` replaces `{i}` with the instance number, so the screenshots are named `trips-0.png` through `trips-15.png`. It also reports pass/fail status and memory usage. See [Parallel runs](parallel.md).
 
 !!! info "Before you script"
 
@@ -57,7 +66,7 @@ title: "Script and automate Android apps: control commands"
 | Category | Commands |
 |---|---|
 | **Input** | `tap X Y`, `tap-text TEXT`, `swipe X1 Y1 X2 Y2 [ms]` (flings), `drag X1 Y1 X2 Y2 [ms]` (no fling), `pinch CX CY FROM TO [ms]`, `wheel X Y AMOUNT`, `type TEXT`, `key NAME [count] [ctrl\|shift\|alt\|meta\|numlock\|capslock]`, `back`, `paste`, `autofill fill Label=value&...&submit=Button` (signs in by the fields' labels; URL-encoded, values never logged), `autofill` (where it is) |
-| **Watch** | `ambient on [burnin] [lowbit]`, `ambient off` (resumed activities using the wearable shared library or Wear Compose's `rememberAmbientModeManager()` receive transitions and minute updates while ambient), `tile [list\|show COMPONENT\|refresh\|remove]` (the app's tiles; [needs a source checkout](devices-and-launch-options.md)), `whs [distance METRES\|calories KCAL\|floors N\|heart-rate off-body\|unavailable\|auto\|gps unavailable\|no-gnss\|acquiring\|tethered\|auto\|asleep\|awake\|fall\|auto-pause\|auto-resume\|end REASON\|other-app NAME\|off\|speed M/S\|cadence N\|elevation METRES\|vo2max N\|lacks WORD...\|nothing]` (Health Services: the exercise in progress and the day's totals, an amount added to them, why a sensor has no reading, what the wearer does, or what the watch or another app does to the exercise), `watch` (worn, heart rate, steps and goal), `watch step-goal 8000`, `watch weather rain temp 8 precip 90`, `watch weather hour 3 snow`, `watch weather day 1 cloudy high 12 low 5`, `watch weather off` or `reset` (what the watch's weather provider answers) |
+| **Watch** | `ambient on [burnin] [lowbit]`, `ambient off` (resumed activities using the wearable shared library or Wear Compose's `rememberAmbientModeManager()` receive transitions and minute updates while ambient), `tile [list\|show COMPONENT\|refresh\|remove]` (the app's tiles; [needs a source checkout](devices-and-launch-options.md)), `complication [list\|show COMPONENT [TYPE]\|refresh\|tap\|remove]` (the data the app's complications give a watch face, as text), `whs [distance METRES\|calories KCAL\|floors N\|heart-rate off-body\|unavailable\|auto\|gps unavailable\|no-gnss\|acquiring\|tethered\|auto\|asleep\|awake\|fall\|auto-pause\|auto-resume\|end REASON\|other-app NAME\|off\|speed M/S\|cadence N\|elevation METRES\|vo2max N\|lacks WORD...\|nothing]` (Health Services: the exercise in progress and the day's totals, an amount added to them, why a sensor has no reading, what the wearer does, or what the watch or another app does to the exercise), `watch` (worn, heart rate, steps and goal), `watch step-goal 8000`, `watch weather rain temp 8 precip 90`, `watch weather hour 3 snow`, `watch weather day 1 cloudy high 12 low 5`, `watch weather off` or `reset` (what the watch's weather provider answers) |
 | **Device &amp; window** | `device [NAME\|WxH[@d]]`, `fold [open\|half\|closed\|toggle\|angle DEG]`, `skin [NAME\|off]`, `size WxH`, `window WxH`, `window click X Y`, `window front\|show\|background\|minimize\|hide`, `window float on\|off\|toggle`, `rotate left\|right\|portrait\|landscape`, `zoom actual\|fit\|in\|out`, `home` / `resume`, `lock` / `unlock` |
 | **Settings** | `appearance dark\|light\|toggle`, `locale TAG`, `fontscale N\|+\|-`, `timezone [ZONE]`, `animscale 10\|1\|0\|toggle`, `keyboard soft on\|off`, `bars [status on\|off] [nav gesture\|off]`, `config` |
 | **Network** | `network` (status), `network online\|offline\|3g\|lossy`, `network latency MS`, `network bandwidth KBPS`, `network wifi [on\|off\|signal DBM]`, `network cellular [on\|off]`, `network unmatched [clear]`, `network save` |
@@ -69,10 +78,12 @@ title: "Script and automate Android apps: control commands"
 | **Device info** | `info` answers `width=822 height=1782 density=2.0 rotation=0 ... activity=com.example.MainActivity ... name=phone` for programs. New words can be added before `name`, which is the last and may have spaces. |
 | **Failures** | `checked COMMAND` answers `ok ANSWER` or `failed ANSWER`, so a script need not know each command's wording: `checked tap-text Save` is `failed not found: Save` when nothing shows it. |
 | **Shared control** | `claim [--force\|status\|release\|use ID]` (reserve writes; other control clients can still read the screen. A lease ends after ten idle minutes, and `ctl.py --lease ID CMD` uses it from a later connection), `events on\|off`, then `events [SEQUENCE]` or `what-happened` (recent activity, screen, dialog, toast, keyboard, permission, network failure and exception events; nothing is collected while off), `mode cursor [on\|off]` (a dot under scripted taps and swipes in the Mac window; on by default while recording input, on replay and in windowed MCP launches; not in `shot` images) |
-| **Inspection** | `activity`, `windows`, `viewtree [FILE]`, `nodes`, `insets`, `display`, `a11y [show]`, `screenreader on\|off\|next\|previous\|activate\|traversal\|log`, `debug layout on\|off`, `logcat on\|off`, `stack` (the activity stack with each activity's state), `gaps` (framework calls nothing here implements, and the [limits this run met](limitations.md#what-apksim-says-about-it)), `gaps services [on\|off\|all\|reset]` (per system service, what the app asked and which answers were a default, counted from `on`: what to build next for that app) |
+| **Inspection** | `activity`, `windows`, `viewtree [FILE]`, `nodes`, `insets`, `display`, `a11y [show]`, `screenreader on\|off\|next\|previous\|activate\|traversal\|log`, `debug layout on\|off`, `debug taps on\|off` (Show taps: spots under the fingers in the Mac window), `logcat on\|off`, `stack` (the activity stack with each activity's state), `gaps` (framework calls nothing here implements, and the [limits this run met](limitations.md#what-apksim-says-about-it)), `gaps services [on\|off\|all\|reset]` (per system service, what the app asked and which answers were a default, counted from `on`: what to build next for that app) |
 | **Deterministic tests** | `settle [MAX_MS] [QUIET_MS] [HORIZON_MS]`, `restart [URL]`, `clock [ISO\|epoch-ms\|real]`, `diff GOLDEN ACTUAL [MAP] [DELTA]` |
 | **Performance &amp; misc** | `frames`, `fps`, `shaders`, `video [blank\|on]`, `maxfps [N]`, `stats`, `ping`, `quit` |
 
-With `keyboard soft on`, use `keyboard show` to bring up the keyboard. If a full-screen editor opens over the activity, the IME insets move to that window. A confirmation alert without an editor leaves them with the editor underneath. `getWindowVisibleDisplayFrame` reflects the space above the keyboard. Press Back once to hide it and again to dismiss the editor.
+With `keyboard soft on`, use `keyboard show` to bring up the keyboard. In the Mac window the keys span the screen above the gesture handle or navigation buttons. The keyboard hides when the app dismisses the IME. As on Android, it stays up when a field only loses focus.
+
+If a full-screen editor opens over the activity, the IME insets move to that window. A confirmation alert without an editor leaves them with the editor underneath. `getWindowVisibleDisplayFrame` reflects the space above the keyboard. Press Back once to hide it and again to dismiss the editor.
 
 Looking for standard `adb` commands, Maestro flows or AI agent integration? See [adb device](adb-device.md) and [MCP server](mcp.md). [Agents, Bluetooth LE and scenes](agents-ble-scenes.md) is an overview of the scripted hardware an agent or a script can drive: BLE peripherals, Health Connect records, and several linked instances.

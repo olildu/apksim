@@ -108,8 +108,6 @@ static.Debug.getBinderProxyObjectCount	all	0	(b) ART and native-heap statistics 
 static.Debug.getBinderReceivedTransactions	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
 static.Debug.getBinderSentTransactions	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
 static.Debug.getLoadedClassCount	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
-static.Debug.getNativeHeapFreeSize	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
-static.Debug.getNativeHeapSize	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
 static.Debug.getPss	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
 static.Debug.getRss	all	0	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
 static.Debug.getRuntimeStats	all	empty	(b) ART and native-heap statistics are 0 or empty (an app's memory report shows 0)
@@ -130,7 +128,6 @@ static.TrafficStats.getTotalTxBytes	all	0	(b) no socket traffic has flowed yet o
 static.TrafficStats.getTotalTxPackets	all	0	(b) no socket traffic has flowed yet on this fresh instance; the emulator had boot traffic
 static.UserManager.supportsMultipleUsers	all	false	(b) a property of the device's build
 static.WebView.getSafeBrowsingPrivacyPolicyUrl	all	null	(b) null where the device's WebView package answers
-static.WebView.getWebViewClassLoader	all	null	(b) null where the device's WebView package answers
 sticky.battery.extra.plugged	all	0	(b) by design: the battery is not charging, so nothing is plugged in; the emulator is on AC
 svc.accessibility.getAccessibilityFocusColor	all	0	(b) no accessibility services are installed, focus colour and width are 0
 svc.accessibility.getAccessibilityFocusStrokeWidth	all	0	(b) no accessibility services are installed, focus colour and width are 0
@@ -139,7 +136,7 @@ svc.accessibility.getInstalledAccessibilityServiceList	all	empty	(b) no accessib
 svc.account.getAuthenticatorTypes	all	empty	(b) no account authenticators (no Google services)
 svc.app_function	all	null	(a) app functions are indexed by AppSearch, which is not simulated: `getSystemService(X)!!` throws
 svc.app_search	all	null	(a) the platform's document index is not simulated, and a service that failed every session would be no better: `getSystemService(X)!!` throws (androidx.appsearch's LocalStorage needs no service)
-svc.appwidget.getInstalledProviders	all	empty	(b) no widgets and no launcher to pin them
+svc.appwidget.getInstalledProviders	app,activity	empty	(b) by design: the probe app has no widget, and no other app is installed
 svc.appwidget.isRequestPinAppWidgetSupported	all	false	(b) no widgets and no launcher to pin them
 svc.audio.getAllowedCapturePolicy	all	0	(b) AudioManager default: 0 where a device says >0
 svc.audio.getMicrophones	all	empty	(b) no microphone unless `--mic`, so AudioManager lists no input

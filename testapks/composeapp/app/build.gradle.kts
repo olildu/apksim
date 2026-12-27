@@ -116,6 +116,7 @@ dependencies {
 
   // Exercise a restart that goes through a helper activity in another process.
   implementation("com.jakewharton:process-phoenix:3.0.0")
+  implementation("com.google.code.gson:gson:2.11.0")
 
   // Core Android dependencies
   implementation(libs.androidx.core.ktx)
@@ -180,6 +181,8 @@ dependencies {
   androidTestUtil(libs.androidx.test.services)
   androidTestImplementation(libs.androidx.test.espresso.core)
   androidTestImplementation(libs.androidx.test.uiautomator)
+  // WebViewProviderTest: what the library says WebView has, it can call (issue 1326).
+  androidTestImplementation(libs.androidx.webkit)
   androidTestImplementation(libs.mockito.android)
   // MockK: inline, object, static and constructor mocks, which on the JVM need Byte Buddy's agent (MockkTest).
   androidTestImplementation(libs.mockk.android)

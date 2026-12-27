@@ -147,6 +147,8 @@ again, or keep such sessions alive for the length of the walk.
 
 ```
 network                      mode, file, profile, counts (recorded / replayed / fetched / unmatched)
+network airplane-off         ends airplane mode and nothing else: the conditions `offline` replaced come back (a launch's
+                             `--network`); with airplane mode not on, nothing changes (`cmd connectivity airplane-mode disable`)
 network online|offline       offline: DNS fails (UnknownHostException), connects fail (ENETUNREACH), open
                              connections are closed, the JDK's lookup cache is flushed (both ways, as Android flushes
                              its resolver's), and ConnectivityManager loses its default network (callbacks get onLost;
@@ -169,6 +171,9 @@ network wifi signal DBM      Wi-Fi's signal in dBm, or `signal level N` (0-4)
 network cellular [on|off|toggle]  mobile data's switch (`mobile` and `data` work too)
 ```
 
+`network save` reports how many entries it wrote to the HAR, including unfinished requests in that snapshot.
+If the write or rename fails, it returns an error and keeps the recording for the next save or exit.
+
 The status line (`network` alone) ends with the radios: `wifi on, connected, -50 dBm (level 4 of 4); mobile data off`.
 The Features > Network menu has Wi-Fi and Mobile Data items (checked while on), and adb has `svc wifi
 enable|disable`, `svc data enable|disable`, `cmd wifi set-wifi-enabled enabled|disabled`, `cmd wifi status` and `cmd
@@ -182,7 +187,8 @@ can be set, swapped and restored around socket calls.
 
 ## Wi-Fi and mobile data
 
-`network offline` is the whole network (airplane mode). The radios (`Radios.java`, `NetConnectivity.publish`) are what
+`network offline` is the whole network (airplane mode), and `network airplane-off` ends it and gives back the conditions
+it replaced. The radios (`Radios.java`, `NetConnectivity.publish`) are what
 an app on a phone sees when one of them goes, through ConnectivityManager, WifiManager, TelephonyManager and their
 broadcasts:
 
@@ -238,12 +244,14 @@ listed again as headers), and header names in lower case as they were sent. Each
 - `_apksimRedactedInput` on an entry of a flight recording: the request carried text the recorder leaves out of its
   input journal (a typed password), and its body and URL hold as many `x` instead (flight-recorder.md "Privacy").
   Replay answers a request with that method and URL from it even when the body differs.
-- `_apksimUnfinished` on an entry: still going on when the recording was written (a gRPC or event stream that stays
-  open): what there was of it by then.
+- `_apksimUnfinished` marks the part of a request or response captured so far (for example, a gRPC stream that
+  stays open). If the same snapshot includes the completed exchange or its error, only that final entry appears.
+  Two identical requests still have separate entries.
 - `response._apksimTrailers`: trailers after the body (gRPC's `grpc-status` and `grpc-message`).
 - `_webSocketMessages` on the entry of a `101` upgrade, as Chrome writes them: `{type: send|receive, time, opcode,
   data}` per message, the app's unmasked, permessage-deflate inflated; text as text, anything else base64. The newest
-  2000 messages, 4 MB in all, 1 MB of each (`_apksimSize` on one that was cut).
+  2000 messages, 4 MB in all, 1 MB of each (`_apksimSize` on one that was cut). Messages share the 300 ms
+  save window with HTTP exchanges, even if the app makes no further requests.
 
 - `log._apksimCertificates`: each host's certificate chain as the server sent it (base64 DER), so a replayed TLS
   session presents the real certificates: hostname verification and OkHttp `CertificatePinner` pins pass as they did
@@ -526,6 +534,9 @@ while `rec off net` has the capture paused.
 - `scripts/check-replay-match.sh` (`ReplayMatchCheck`; CI's quick checks): left-out input taken out of requests and the
   marked entry's match, loose query values and the option named for them, failed connects recorded and failed again, and
   the per-entry report `apksim replay` writes.
+- `scripts/check-har-save.sh` (`HarSaveCheck`; CI's quick checks): a save, which copies from the last file what it
+  already encoded, writes byte for byte what encoding everything gives, over random runs of exchanges, WebSocket messages
+  and saves, with the file cut short, written over, replaced or deleted by somebody else and with saves that fail.
 - `scripts/check-net-fetch.sh` (`FetchCheck`; CI's quick checks): `--network-unmatched fetch:OUT` against servers on the
   same machine: a request IN has answered from IN (the server never asked); ones it lacks fetched over plain HTTP and TLS
   (a POST body, gzip, chunked, a 404, a host looked up by its real name) and kept in OUT with Authorization and Set-Cookie

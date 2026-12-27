@@ -206,14 +206,17 @@ session. It is as `apksim beam`'s saved sessions (docs/beam.md), on the server.
   hand-off is (`SlotPack`: no links or special files, at most 50,000 files and 1 GB) into
   `STATE/serve/kept/<id>/<package>/`, replacing what the key kept for that package, instead of being erased. A new
   pack is written beside the old one and becomes the kept one in a single rename of its metadata, so a save that
-  fails or a server that stops mid-save leaves the previous data as it was.
+  fails or a server that stops mid-save leaves the previous data as it was. A missing slot or unreadable folder
+  fails the save. The `.device` folder may be absent. If existing metadata is unreadable or incomplete, the server
+  skips replacement and automatic cleanup for that package until it can read a valid record again.
 - **Reopening:** a later session with the same key, on an APK of the same package, starts on that data: the same build
   is `reopened`; another build is `copied` only when the same key signs both, as Android keeps an update's data, and
   otherwise `refused` (it starts empty and keeps nothing, so what was kept stays). The tab is told which after the APK
-  is ready and before the app launches, as `d {"kept":"new"|"reopened"|"copied"|"refused"|"failed"|"busy"|"off","why"}`
-  (`restored` when `restore=` data came with it, which wins and is then kept). Kept data is labelled with the build's
-  SHA-256 and signers as read when its session started, so replacing a catalog file meanwhile changes nothing. A session that ends with its data kept
-  says so in its log.
+  is ready and before the app launches, as `d {"kept":"new"|"reopened"|"copied"|"restored"|"refused"|"failed"|"busy"|"off","why"}`.
+  Data supplied with `restore=` takes precedence (`restored`). If the server cannot read the existing kept record, a restore
+  still starts on the supplied data, but the tab gets `failed` and a warning that changes will not be kept.
+  Kept data is labelled with the build's SHA-256 and signers as read when its session started, so replacing a catalog
+  file meanwhile changes nothing. A session that ends with its data kept says so in its log.
 - **One session per key:** a start whose key is in use first waits (before the upgrade) up to 3 s for the session on
   it to begin ending, then for as long as it is ending (its data being packed: 60 s at most), so the page's Start again
   or a reload starts on what the last session kept. Past that it runs without the kept data and keeps nothing (`busy`),
@@ -222,6 +225,7 @@ session. It is as `apksim beam`'s saved sessions (docs/beam.md), on the server.
   under the same token (another token, or a changed one, finds nothing), and the key itself is stored nowhere and never
   shown in `/api/status`. Everyone who holds one token shares its keys: make them unguessable.
 - `GET /api/kept/KEY`: `{"inUse", "packages": [{"package", "sha256", "size", "saved", "used"}]}`.
+  The server logs and omits packages whose records it cannot read. Other packages still appear.
   `DELETE /api/kept/KEY` forgets everything that key kept (`{"forgot": N}`; `404` for nothing, `409` while a session
   has it). Both need the token, and DELETE an allowed `Origin`, as a POST does; a server that does not own the store
   answers `503`.
@@ -752,7 +756,7 @@ write files on the machine.
 **Shell commands** (issue 397). The launch options (`--activity`, `--broadcast`, `--setting`) cover a session's first
 moment; a tab's `shell ID LINE` message runs an `adb shell` command line in the running session, with no adb device. ID
 is the tab's own tag (letters, digits, `_`, `-`, at most 24), LINE one line of at most 4000 characters, and the answer
-is `a {"id": ID, "status": N, "out": TEXT}` (the exit status and what the command printed, at most 256 KB) or
+is `a {"id": ID, "status": N, "out": TEXT}` (the exit status and what the command printed, at most 256 KB, and `"truncated": true` when there was more) or
 `a {"id": ID, "error": TEXT}`. A page may run one command per message, without `;`, `&&`, `||`, a pipe or a
 redirection, and only these:
 
@@ -761,7 +765,7 @@ redirection, and only these:
 | `am start` (`start-activity`) | `-W`, `-a ACTION`, `-d URI`, `-t TYPE`, `-c CATEGORY`, `-n PKG/CLASS`, `-p PKG`, `-f FLAGS` and the extras below; a component or package must be the app's own |
 | `am broadcast` | the same but `-W`; sent to the app's own package (`-p` is added when the line names neither it nor a component), ordered, and the answer has the result code (`Broadcast completed: result=N`); lines sent at once run one after another, as two in flight to one receiver ended the app (issue 412) |
 | `settings get\|put global\|secure\|system KEY [VALUE]` | as `adb shell settings`; `animator_duration_scale`, `font_scale` and `bluetooth_on` are the device controls they are over adb |
-| `cat PATH` | one file inside the app's `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(null)` or `getExternalCacheDir()` (as `/data/data/PKG/files/NAME`, `/sdcard/Android/data/PKG/files/NAME`), after `..` and symlinks; read only, at most 256 KB; a path outside them, a missing file or a directory is status 126; binary files come back as text, and a file over the cap is cut without a marker |
+| `cat PATH` | one file inside the app's `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(null)` or `getExternalCacheDir()` (as `/data/data/PKG/files/NAME`, `/sdcard/Android/data/PKG/files/NAME`), after `..` and symlinks; read only, at most 256 KB; a path outside them, a missing file or a directory is status 126; binary files come back as text, and of a file over the cap the answer has the start and `"truncated": true` |
 
 Extras are the ones `--broadcast` takes: `--es`, `--ez`, `--ei`, `--el`, `--ef KEY VALUE`. Anything else (`pm`, `input`,
 `ls`, `cat` of anything else, `logcat`, `apksim CMD`, `am instrument`, `am startservice`, an `intent:` URI, another package) is answered

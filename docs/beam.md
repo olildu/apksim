@@ -186,6 +186,17 @@ keeping a session to use later is the visitor's choice.
   as long as the session is saved (`keep-saved-days` days after its last use, default 7; `never` keeps it for good), so it can be
   recovered. A saved session whose build is gone anyway (deleted by hand, or the cache emptied) waits for that build:
   beaming it again (same hash) brings it back, and `run` says so meanwhile.
+  If Beam cannot list saved sessions or read a saved record's id and build hash, it skips build cleanup across
+  all sites. `beam sweep` and `beam forget --all --builds` report the problem and exit 1. Readable sessions can
+  still expire or be forgotten. Once the records are readable again, the next sweep resumes build cleanup.
+  - **If a record is unreadable**, `apksim beam saved` reports the path but omits the session from the list.
+    Neither expiry nor `forget` removes that session's data, even if `forget --all` succeeds.
+    With the agent stopped and the session closed, back up `STATE/beam/saved/<id>.json` and the matching
+    `k<id>-N` slots and their `.device` folders under `STATE/cache/data/<package>/`.
+    **Before restoring access or the record**, check `keep-saved-days` with `apksim beam config`.
+    An installed launchd job can expire an old session on its daily sweep even while the agent is stopped.
+    If needed, extend the retention period first. Then restore read access or restore the same session's
+    record from a known good backup. Do not guess the build hash. Verify the id and build with `apksim beam saved`.
 - **Recovering it locally**:
   - `apksim beam saved`: each saved session's id, app, site, when, size, and whether its build is still there.
   - `apksim beam run ID [launch options]`: opens it in apksim's own window as an ordinary local launch of the stored
@@ -194,8 +205,9 @@ keeping a session to use later is the visitor's choice.
   - `apksim beam forget ID`: erases its data; its build then gets the ordinary `keep-days` hold from now.
   - `apksim beam forget --all [--site ORIGIN] [--app PREFIX] [--builds]` (issue 382): every saved session, or those of
     one site, or whose app name starts with PREFIX. It prints what it erased; one a tab or `run` has open is skipped
-    (exit 1). The builds get the `keep-days` hold as with `forget ID`; `--builds` (only while no agent runs, which is
-    what knows the sessions' builds) also removes, now, every build no saved session keeps.
+    (exit 1). The builds get the `keep-days` hold as with `forget ID`. With the agent stopped, `--builds` also
+    removes unheld builds across **all sites**, even when no saved session matches. Saves outside the filters
+    keep their data and builds until forgotten or expired by the agent or `apksim beam sweep`.
   - From a page, a site's own saves only (issue 382): `DELETE /beam/saved/ID` erases one and `DELETE /beam/saved` all of
     them, answering `{"erased":[ids],"skipped":[{"id","why"}]}` (a session open in a tab is skipped; another site's id is
     404). Like a start, it asks on the Mac unless the site is trusted (a dialog with Delete / Don't Delete, no answer is
@@ -835,10 +847,15 @@ First review:
   (still, since its app has quit: ~1.2 s to the Mac's first frame against ~0.5 s for a live move). Unticked, a move is
   phase 4's live one. If the server cannot hand off, the move goes on without the data (logged); if this Mac then
   fails to take the session (its sessions all in use, a refused grant, an instance that does not start), the page
-  opens the server's session again with the hand-off's ticket (`restore=`): the server, which keeps the pack until the
-  ticket expires (5 minutes), checks the ticket and that the data is this app's, unpacks it into a slot of the new
-  session's own (`bm<12 hex>-0`, erased with it as any other), deletes the pack (used once), says so in an `r` line,
-  and the app starts there with what it had saved. Past the ticket's life it starts without it, and says so.
+  opens the server's session again with the hand-off's ticket (`restore=`). Once the server admits the session, it
+  checks the ticket and the app's package, unpacks the data into the session's own slot (`ks<12 hex>-0`, erased
+  when it ends), deletes the pack and reports success in an `r` line. Only one restore can succeed, even if two tabs try.
+  If the server refuses the session as busy, choose **Retry with saved data** in the same tab before the original
+  ticket expires (5 minutes). Each click makes one attempt. **Start** skips the handoff. Starting another session,
+  changing apps or where the app runs, or leaving the page drops the offer. The page keeps the retry in memory only.
+  If the server admits the session but cannot restore, the app starts without the moved data and says so. The pack
+  remains available to a client with the ticket until expiry. The page offers no retry once a session may have made
+  new progress, or if the connection breaks without a definite refusal.
   A move from the Mac to the server never takes data (the agent offers no handoff: what a site's app wrote on the
   visitor's Mac stays there).
 - **Behind a sign-in** (issue 173, protocol 2): as for the APK in phase 2, the agent's own download of the pack fails
@@ -1632,7 +1649,7 @@ the screen size), `wheel X Y AMOUNT` (inject-scroll: apksim's notches over scrcp
 `rotate portrait|landscape|left|right` (auto-rotate off and `user_rotation` set; an app that fixes its orientation, the
 lock screen included, stays as it is, as in a hand), `logcat on|off` (`adb logcat --pid` of the app into the session's
 log). The tab's `device`, `viewport`, `window`, `camera`, `sensor`, `sysfs`, `fold`, `inspect` (in a session without the inspector), `rec`, `keep`,
-`appearance`, `locale`, `fontscale`, `animscale`, `permission`, `audio`, `video`, `rotary`, `ambient`, `tile`, `whs`, `watch`,
+`appearance`, `locale`, `fontscale`, `animscale`, `permission`, `audio`, `video`, `rotary`, `ambient`, `tile`, `complication`, `whs`, `watch`,
 `detach`, `attach` and `handoff` answer `r refused: not on a device session` (`Session.SIMULATOR_ONLY`), and the bridge answers any other
 command it lacks (`network failures` too) `error: X: not on a device session`. A shell line (`shell ID LINE`) runs as `adb shell` on the device:
 full (as typed) only for a start with `"adb": true` while `allow-adb` is on (the agent starts the bridge with
@@ -1642,8 +1659,8 @@ the animation and font scales, `am start`/`am broadcast` only with the app's `-n
 app's own folders: internal data through `run-as` (so a debuggable build), and the `files/` and `cache/` folders under
 `/sdcard/Android/data/PKG/` (or `/storage/emulated/0/...`) as a plain `cat`, which the shell user may read where
 `run-as` is refused (issue 708; the check is on the path as written and relies on `/sdcard` not supporting symlinks,
-as on stock Android). Output is kept to 256 KB (adb is stopped past it). `scripts/check-device-cat.sh` checks the
-paths.
+as on stock Android). Output is kept to 256 KB (adb is stopped past it, and the answer has `"truncated": true`). `scripts/check-device-cat.sh` checks the
+paths and the cut.
 
 **Session info.** `i` has `"target": "device"` and `"targetDevice": {"serial", "model", "sdk", "width", "height"}` (the size as `GET /beam/devices` lists it, left out when unknown), `device` the device's own size as `wm size` gives it (`"1920x1080"`, never the simulator's preset name; left out when unknown; a turned device's picture size is in each frame's header), `rec: false`,
 `inspect` and `inspectAllowed` as below (false while `devices-inspect` is off), `audio: "off"` and no `keep`. Only the bridge's own lines (at the start of a

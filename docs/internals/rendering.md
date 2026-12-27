@@ -56,15 +56,19 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   pixels (canvas and Matrix scale+translate only) gets a copy already that size, resampled once on the CPU
   (`GpuNative.resampleCpu`, bilinear in float matching Skia; Metal in 0.95 and earlier), which HWUI then blits 1:1; Skia's CPU bilinear was most of a map screen's frame, and of a 2560x1600
   tablet screen with a full-screen background (raster ~36 → ~2.3 ms, test app `apksim://bitmaps`). Copies are cached
-  (96 MB, LRU), and so are the uploaded originals (their own 96 MB); no table holds a Bitmap itself (copies are keyed
-  by Skia's process-wide generation ID), so an app drawing a new bitmap every frame keeps nothing alive. They are made for every size asked for in the frame a bitmap is first drawn (a View records its
+  (32 MB, LRU), as are uploaded originals (their own 32 MB). The keys use Skia's process-wide generation ID so
+  the cache never holds an app's Bitmap. Copies are made for every size asked for in the frame a bitmap is first drawn (a View records its
   background once and HWUI redraws that recording every frame, so it is never asked for twice), then only for a
   size asked for again within 8 frames, so zooms and per-frame content (video) stay on the CPU after their first
-  frame. sRGB ARGB_8888 only (other colour spaces and configs stay HWUI's, counted under `config`). A draw off whole pixels is left to HWUI, except a big one (256K device pixels or more: a full-width
+  frame. Keep a first copy for two more frames (a tile can alternate between two rounded widths), then retain
+  just its key through frame 120. Another request for it earns the usual 120 frames of caching, even if the View
+  records only occasionally. Display lists still hold the pixels they draw. `gpu-check.py --metal APP.apk`
+  checks for identical screenshots across ten redraws of `apksim://bitmaps?animate=0`, then forces those Views
+  to record again with `debug layout` and checks that the remade copies stay cached.
+  sRGB ARGB_8888 only (other colour spaces and configs stay HWUI's, counted under `config`). A draw off whole pixels is left to HWUI, except a big one (256K device pixels or more: a full-width
   CENTER_CROP header, 1782 x 1002.4) which is snapped to the pixel grid, edges moving half a pixel at most and the size by under 0.2% (for the clipped CENTER_CROP case maxDelta 4 of 255
   against HWUI's own sampling; an unclipped fractional edge becomes a hard one; raster 8.3 → 2.2 ms on `apksim://bitmaps?header=1` in landscape, issue 491;
-  `-Dapksim.gpuBitmapsSnap=false` keeps them HWUI's). A copy dropped from the
-  cache stays alive in display lists still drawing it. `-Dapksim.gpuBitmaps=false` turns it off; `shaders` shows
+  `-Dapksim.gpuBitmapsSnap=false` keeps them HWUI's). `-Dapksim.gpuBitmaps=false` turns it off; `shaders` shows
   hits and why draws went to HWUI (`small`, `config` by Bitmap.Config, `new`, `budget`, `unaligned`). Metal targets
   are linear (buffer-backed, pooled): reading back a tiled texture made the CPU untile it, ~3 ms per full screen.
 - `gpushader.m` & `AgslCpuCompiler`: Metal compute pipelines (`MTLComputeCommandEncoder`, `apksim_kernel`) are the
@@ -226,7 +230,7 @@ one that native code made current alone.
   of the register as it was, and packs stack arguments, where Android gives each eight bytes (`glTexSubImage3D`'s eleven,
   `glBlitFramebuffer`'s ten). `native/gles_abi.h` lists the functions this is about, from the NDK's headers
   (`scripts/gen-ndk-returns.py`).
-- *The lock on a Mac* is Java's and native code's together, with the exceptions for `glFinish` and `glClientWaitSync` on both sides, and for native code `eglWaitClient`, `eglWaitGL` and `eglClientWaitSync` too. A
+- *The lock on a Mac* is Java's and native code's together, with the exceptions for `glFinish` and `glClientWaitSync` on both sides, for native code `eglWaitClient`, `eglWaitGL` and `eglClientWaitSync`, and for Java’s `eglClientWaitSync` without a flush. A
   native call waits 2 s for it and then goes ahead: inside `GetPrimitiveArrayCritical` it holds off the garbage
   collection that the lock's holder, in Java, may be waiting for.
 - *With the stand-in* (Java chose it first, `--gles off`, or no library) native code gets no extensions, no error and NULL (with native EGL, functions that need a context of its own), as Java does, and a
@@ -242,8 +246,8 @@ The legacy `javax.microedition.khronos.egl.EGL10` (`EGLContext.getEGL()`) works 
 own `com.google.android.gles_jni.EGLImpl` and `EGLContextImpl` ahead of the framework's (that jar's EGLImpl is not
 instrumented, so its natives cannot be shadowed, and its class initializer, like GLImpl's, called one nothing
 implements: touching EGL10 ended the app). EGLImpl is EGL10 over `android.opengl.EGL14`, so a real EGL where
-`ShadowSimEGL14` has one and Robolectric's stand-ins otherwise; a window surface is EGL14's pbuffer (512 square for a SurfaceTexture no
-view shows: its default buffer size is not read). `EGLContext.getGL()`, and so the `GL10` a GLSurfaceView hands its renderer, is apksim's
+`ShadowSimEGL14` has one and Robolectric's stand-ins otherwise; a window surface is EGL14's pbuffer (sized from the
+view, ImageReader or SurfaceTexture's default buffer size). `EGLContext.getGL()`, and so the `GL10` a GLSurfaceView hands its renderer, is apksim's
 `GLImpl`, generated by `gen-gles-shadows.py` from the five GL10/GL11 interfaces: the 74 methods GLES20 has with the same signature go there
 (libGDX reads its version from it before anything else, and ended with a NullPointerException while it was null), and the 176
 that are OpenGL ES 1's own do nothing and log `called unimplemented OpenGL ES API`, once each. Not done: pixmap surfaces, `eglCopyBuffers`. `GlesTest`
@@ -335,6 +339,36 @@ way to swap (a library's own `eglSwapBuffers`) can end there too. Windows native
   display before that (above): the grid of swaps goes on unless one came a whole interval late, so a sleep that ends a few ms
   late (3-7 ms on a busy Mac) does not add up. With a restart at 4 ms a view that draws all the time had 48 frames a second
   at a cap of 60.
+- *While nothing shows the screen* (`Host.unseen`: `-Dapksim.lazyRaster=true`, also enabled by ordinary `crawl.py` walks,
+  headless with no stream, framewatch, recording or shared surface) a view's frame is kept and not read. `keep` copies it at the swap into a texture of the app's context, on the
+  GPU (`glCopyTexSubImage2D`), with the read framebuffer, read buffer and texture binding put back. On EGL 1.5 the producer
+  inserts a fence after the copy and flushes it. A later swap by the same producer drops the superseded fence without
+  waiting. The reader waits for the newest fence before attaching the texture, then releases the fence even if the read
+  failed. A different producer sharing the texture also waits before overwriting it. A direct read of the window between
+  copies replaces the picture but leaves the fence in place, since it does not touch the texture. Without fence support, or if fence
+  creation fails, the producer calls `glFinish` instead. The window's
+  own buffer stays as it is, so an app that draws over its last frame (`EGL_SWAP_BEHAVIOR` `EGL_BUFFER_PRESERVED`) sees no
+  difference; two buffers swapped in turn would not do for it. What wants the view's picture (`VideoSurfaces.picture` and
+  `withPicture`: `TextureView.getBitmap`, a software draw, and `readAll` before any frame that is drawn) has the last frame
+  read then (`latest`). A read by the app still leaves the recorded view due for a redraw before the screen is shown.
+  Only a deferred swap sets the flag that asks `readAll` to visit the surfaces. Readers of one surface take turns fetching
+  and installing its bitmap. The window pins it before letting go of its lock, so closing the window cannot recycle it
+  before the view takes that pin or drops it. The read runs in a context of the window's own, which shares the app's
+  textures, on a thread of its own, so the
+  app's thread and context are not needed. That context lives until the window closes, so the last frame outlives the
+  app's context; a window that closes, or whose display may end (`on`, before an `eglTerminate`), has it read first
+  (`settle`). The texture's name is one no `glGenTextures` gives out, so another context that swaps the window has it
+  only if it shares it (`glIsTexture` on every swap, as handles can be reused), and gets one of its own otherwise.
+  Before closing or changing share groups the reader deletes the old texture in its own context. If the first read
+  fails, the producer deletes it while still current, as the reader may not have a context. The first frame kept is read at once: if that
+  fails, or the context is OpenGL ES 1, or the buffer is multisampled, or binding the texture failed, the
+  window's frames are read at each swap as before (`readEach`). `stats` says what became of the frames
+  (`glFrames=READ/KEPT/LATER`: read at their swap, kept, and of those read later) and how many frames HWUI drew (`drawn=`);
+  `scripts/kept-frame-check.py` (testapks/glframe-fixture) asks for the picture each way there is: `shot`, `adb screencap`,
+  a stream, `record start` and `adb screenrecord`, the last two of which had no frames on such a screen (`MjpegRecorder`
+  takes presented frames too, and `Host.deferRaster` did not ask for it). Measured on an M-series Mac, a TextureView about 230 px square
+  on a 1080 by 2400 screen, drawn 110-120 times a second from JavaScript: 51% of a core with every frame read and drawn,
+  18% so (15% in a quiet minute), of which the app's own threads are a third.
 - *The main thread* is told once of the frames that came since it last heard (`VideoSurfaces.publish`, for video and the camera
   too): the view shows the latest. The post goes through a Handler of apksim's own. An app can clear its view's
   (`View.getHandler`), and with a post lost there the view heard of no later frame.
@@ -349,8 +383,8 @@ way to swap (a library's own `eglSwapBuffers`) can end there too. Windows native
   `aPictureBeingReadIsNotDrawnInto`).
 - An encoder's Surface (MediaCodec's, MediaRecorder's) has its frames read the same way, opaque and with the time `eglPresentationTimeANDROID` gave
   (media.md "Encoders"). Its swaps wait for the encoder, not for the display.
-- Not done: frames that Java's EGL draws into an ImageReader's Surface, or that of a SurfaceTexture read with `updateTexImage` (issue 1146; native EGL's arrive, and so do a Canvas's and a decoder's);
-  surfaces of a `TextureView.setSurfaceTexture`.
+- An `ImageReader`'s Surface and a standalone `SurfaceTexture`'s (passed directly or via `new Surface(st)`, EGL14 or EGL10; issue 1146) resolve through `SurfaceTarget`: their pbuffers take the consumer's buffer size (or 1x1 when unset on a `SurfaceTexture`, resizing after the next swap on `setDefaultBufferSize`), do not pace to the display, and deliver flipped/converted `GraphicFrame`s outside `EglWindow`'s monitor with `eglPresentationTimeANDROID` timestamps and listener callbacks (`GlesTest.javaEglDrawsIntoAnImageReader`, `javaEglDrawsIntoAStandaloneSurfaceTexture`).
+- Not done: surfaces of a `TextureView.setSurfaceTexture`.
 
 ### Visible GLES and native EGL plan
 
@@ -390,11 +424,22 @@ native code, with a readback of its own (native.md "Native EGL").
   only, a standby reads it at boot) above what the last collection left, a thread `apksim-native-gc` runs a young
   collection (HeapTrim's eden fill), and a full one (at most every 2 s) when the young one freed under a quarter of
   that or what young ones leave has added up to twice it. A collection that frees nothing doubles the threshold (up to
-  8 times). 25 flings, two interleaved pairs (2026-12-12, cold, headless): peak 521-559 MB against 2.6-5.0 GB, idle
+  8 times). On a Mac with the default settings, if a young collection returns at least half the allowance,
+  try the next one at 32 MB of growth. If that one frees little, go back to 64 MB without triggering a full
+  collection on that account. The limit on accumulated growth since a full collection stays at 128 MB.
+  An explicit `nativeGcMB` or Linux keeps the original policy. `HeapTrimCheck` exercises both policies.
+  25 flings, two interleaved pairs (2026-12-12, cold, headless): peak 521-559 MB against 2.6-5.0 GB, idle
   after 476-512 MB against 4.8-7.3 GB, 113 fps average and p95 13.2-13.3 ms against 97-102 fps and 18-21.5 ms (the
   footprint without it is what slows frames: page faults and memory pressure). The full collections show as single
   frames of up to ~70 ms; an app that legitimately grows by 64 MB and more after its first frame (data, a picture
   cache) pays up to four of them (+64, +128, +256, +512 MB) until the threshold has doubled past its growth. `-Dapksim.nativeGc.log=true` prints each collection.
+  With the shorter cache lifetime, eden return and earlier collections (2026-12-26, M4 Pro, five interleaved
+  pairs against `ee445fba9`, macOS pressure warning then normal), median extra footprint while scrolling fell
+  from 51 to 24 MB. Each cold headless launch opened `apksim://bitmaps?list=1` and waited 5.3 s for the idle
+  trim. Subtract that run's settled `stats` footprint from its median `phys_footprint` (sampled every ~5 ms during
+  25 `swipe 400 1570 400 260 105`, five `stats` reads 60 ms apart after each swipe), then take the median of
+  those differences. Total scrolling footprint 137 → 113 MB, peak 213 → 166 MB, scaled cache at the last swipe
+  31 → 11 MB, 112 → 116 fps. Warm idle on the home screen stayed at 88 MB (three pairs, 6 s, pressure warning).
 - Some apps step their shader clocks at 30 Hz on purpose (the owner's does): idle shader screens at 30-60 fps can be
   by design. Measure 120 fps on interactions or the test app's Shader tab.
 - A RenderNode whose last parent goes away (removed from every renderer's tree, or its renderer destroyed) loses its

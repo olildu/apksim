@@ -179,6 +179,25 @@ modes_uiautomator() {
     --xml tests/junit-uia-engine-realtime.xml -e class "$classes" -e uiaEngine true -e realtimeClock true \
     -- --uia engine --realtime-clock
   python3 scripts/ci-no-skips.py tests/junit-uia-engine-realtime.xml 23
+  # Repeated queries must still run a pending change, on either clock.
+  local probe=dev.apksim.composeapp.UiaAdaptiveTest
+  local adaptive=$probe,dev.apksim.composeapp.UiaEngineTest
+  # Share only these two processes' cache. The second must load the first one's profile.
+  local cache
+  cache=$(mktemp -d "$PWD/tests/uia-cache.XXXXXX")
+  local with_cache="docker run --rm -v $PWD/tests:/work -v $cache:/opt/apksim/work/cache $IMAGE"
+  python3 scripts/instrument.py --apksim "$with_cache" app.apk test.apk \
+    --xml tests/junit-uia-adaptive.xml -e class "$adaptive" -e uiaEngine true -e uiaAdaptive true -e uiaPollMethod true \
+    -- --uia adaptive --jvm "-Dapksim.uia.pollMethod=$probe#retry"
+  python3 scripts/ci-no-skips.py tests/junit-uia-adaptive.xml 9
+  python3 scripts/instrument.py --apksim "$with_cache" app.apk test.apk \
+    --xml tests/junit-uia-profile.xml -e class "$probe#repeatedQueriesStillRunDelayedWork" \
+    -e uiaAdaptive true -e uiaExpectProfile true -- --uia adaptive
+  python3 scripts/ci-no-skips.py tests/junit-uia-profile.xml 1
+  python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
+    --xml tests/junit-uia-adaptive-realtime.xml -e class "$adaptive" -e uiaEngine true -e uiaAdaptive true -e realtimeClock true \
+    -- --uia adaptive --realtime-clock
+  python3 scripts/ci-no-skips.py tests/junit-uia-adaptive-realtime.xml 9
   # --start-activities
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-start.xml -e startActivities true \
@@ -197,7 +216,7 @@ modes_device() {
   # Health Connect seeded
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-health.xml -e class dev.apksim.composeapp.HealthConnectTest -e healthSeed week -- --health week
-  python3 scripts/ci-no-skips.py tests/junit-health.xml 18
+  python3 scripts/ci-no-skips.py tests/junit-health.xml 19
   # Simulated camera
   python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
     --xml tests/junit-camera-fake.xml -e class dev.apksim.composeapp.CameraTest,dev.apksim.composeapp.CameraLeftOpenTest \
@@ -280,6 +299,32 @@ bad = [c.get("name") for c in cases if c.find("skipped") is not None or c.find("
 assert len(cases) == 2 and not bad, f"tests: {[c.get('name') for c in cases]}, skipped or failed {bad}"
 print(f"{len(cases)} animation scale tests")
 EOF
+  # WebView pages on Linux (WebKitGTK): lifecycle, JS, @JavascriptInterface, cookies, navigation, input, tree, files, intercept, localhost
+  local wvp=dev.apksim.composeapp
+  python3 scripts/instrument.py --apksim "docker run --rm --init -v $PWD/tests:/work $IMAGE" app.apk test.apk \
+    --xml tests/junit-webview.xml -e webview true \
+    -e class $wvp.WebViewPageTest,$wvp.WebViewProviderTest,$wvp.WebViewNavigationTest,$wvp.WebViewInputTest,$wvp.WebViewTreeTest \
+    -- --no-network
+  python3 scripts/instrument.py --apksim "docker run --rm --init -v $PWD/tests:/work $IMAGE" app.apk test.apk \
+    --xml tests/junit-webview-web.xml -e webview true \
+    -e class $wvp.WebViewFilesTest,$wvp.WebViewInterceptTest,$wvp.WebViewLocalhostTest \
+    -e notClass $wvp.WebViewFilesTest#aProvidersVideoPlays,$wvp.WebViewInterceptTest#aVideoIsTheAppsToo,$wvp.WebViewInterceptTest#aPartTheAppSaysItself,$wvp.WebViewLocalhostTest#aVideoSeeks
+  python3 - tests/junit-webview.xml tests/junit-webview-web.xml <<'EOF'
+import sys, xml.etree.ElementTree as ET
+total_ran = total_all = 0
+for f, min_ran in zip(sys.argv[1:], (106, 39)):
+    cases = list(ET.parse(f).iter("testcase"))
+    ran = [c for c in cases if c.find("skipped") is None]
+    failed = [c.get("name") for c in cases if c.find("failure") is not None]
+    assert not failed and len(ran) >= min_ran, f"{f}: ran {len(ran)} of {len(cases)}, failed {failed}"
+    total_ran += len(ran)
+    total_all += len(cases)
+print(f"{total_ran} webview tests passed ({total_all} total)")
+EOF
+  # The stand-in without pages, as `apksim beam` and images without WebKitGTK have it: what androidx.webkit asks answers there too
+  python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
+    --xml tests/junit-webview-standin.xml -e class $wvp.WebViewProviderTest -- --jvm -Dapksim.webview=false
+  python3 scripts/ci-no-skips.py tests/junit-webview-standin.xml 8
 }
 
 # instrument.py's tools, in working folders of their own.

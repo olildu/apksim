@@ -154,6 +154,10 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     }
     if (info == null) return null;
     info.setQueryFromAppProcessEnabled(w.view, true);
+    // Sealed as the system seals every node it returns (AccessibilityInteractionClient.finalizeAndCacheAccessibilityNodeInfo).
+    // Unsealed, enforceSealed() passed only while this window's direct connection existed: a window closing in the middle
+    // of a walk made getChild throw, where a device's node gives null. Nothing mutates the root after this.
+    info.setSealed(true);
     return info;
   }
 
@@ -664,6 +668,7 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
    * under them. Returns once the window has handled it.
    */
   static boolean deliver(android.view.InputEvent event, boolean sync) {
+    if (UiaAdaptive.ON && Uia.active()) UiaAdaptive.input(event);
     if (event instanceof android.view.MotionEvent m
         && m.isFromSource(android.view.InputDevice.SOURCE_CLASS_TRACKBALL)) {
       // ViewRootImpl gives a trackball move to the focused window's views; Robolectric (and the Host's queue) would

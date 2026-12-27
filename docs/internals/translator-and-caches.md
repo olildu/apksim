@@ -250,6 +250,13 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   instruction only with debug info), DEX references sit in arrays by index shared across threads' views. That
   halved translation time and allocation; a translator change must leave `translate-all.java`'s output identical
   unless it means to change the bytecode.
+  Two direct-peephole edge cases are checked by dedicated fixtures: `MethodTranslator.computeLiveness` takes the
+  single-block no-liveness shortcut only when block 0 has no outgoing edges (guarding `blockCount == 0`), so a
+  single-block self-loop ending in `goto 0` still sees registers live across the back-edge instead of eliding the
+  loop-carried store (`self-loop.dex`); and `MethodTranslator.usesAtMostOnce` (plus a flush in `emitFillArrayData`)
+  refuses store elision before a multi-chunk `fill-array-data` (`size > max(1, 16000 / width)`), where chunk 2+
+  loads the array slot again and would otherwise read the register's previous value (`fill-array-data.dex`, 4000 vs
+  4001 ints). `translate-all.java` on the test app's debug APK (34,818 classes) is byte-identical before and after.
 - **A line counter (`--coverage`) stays out of a try range whose handler reads an object from a register that holds none
   there** (`MethodTranslator.misleadsHandler`, `coveredTries`). A counter cannot throw, but HotSpot takes its bytecodes for
   ones that can: a GC that finds the method interpreted follows them to the handler with the registers as they are, and
@@ -291,7 +298,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   place (none in MockK 1.14.11 or Mockito 5.11.0). Fixture: `testapks/translator-fixture/advice.dex` (`advice/`:
   `Checks` built with `javac -g` and D8 `--debug` as a library jar is, `Reuse` with D8 `--release`), in which
   `TranslatorCheck.adviceParameters` finds a writable parameter copied at entry (7 without any of this) and a store to
-  a read-only parameter's slot (4 with every parameter kept in place). Not done: D8 `--release` removes the exit advice's
+  a read-only parameter's slot (4 with every parameter kept in place). For `advice.dex`, `TranslatorCheck` also
+  requires the six named advice methods to keep their visible annotations and writable parameter-slot stores (including
+  void `Checks.exit` slot 0). Not done: D8 `--release` removes the exit advice's
   `returned = callable.call()` itself, as nothing reads the parameter after it, so with a test APK dexed that way an
   inline mock is made but its stubs answer null, whatever the translator does. `translate-all.java`: the test app and a
   large app (96,916 classes) identical; in test APKs

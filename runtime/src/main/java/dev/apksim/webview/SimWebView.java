@@ -72,7 +72,7 @@ final class SimWebView {
   private final WebView webView;
   private final WebView.PrivateAccess view;
   private final float density;
-  private final WebSettings settings = new RoboWebSettings();
+  private final WebSettings settings = new KeptWebSettings();
   final JsBridge bridge = new JsBridge();
   final Handler handler = new Handler(Looper.getMainLooper());
   private final PageInput input;
@@ -214,7 +214,7 @@ final class SimWebView {
     return null;
   }
 
-  private static void once(String line) {
+  static void once(String line) {
     if (SAID.add(line)) System.err.println("[apksim] webview: " + line);
   }
 
@@ -339,6 +339,7 @@ final class SimWebView {
    * goes to by itself, and back and forward to it, stay in the view there is: a sign-in elsewhere finds its way back.
    */
   private Set<String> handles(boolean text, boolean own, String to) {
+    if (!dev.apksim.HostOs.MAC) return Set.of();  // Linux SOCKS5 routes localhost through PageProxy directly
     String scheme = scheme(to);
     if (!text && asks() && internet() && !Mac.NO_NETWORK && PageHandled.itself(to)) {
       if (handled.contains(scheme)) return handled;
@@ -347,6 +348,10 @@ final class SimWebView {
       return more;
     }
     return own || !text && scheme.equals("about") ? handled : Set.of();
+  }
+
+  boolean openHeight() {
+    return openHeight;
   }
 
   public void destroy() {
@@ -590,8 +595,13 @@ final class SimWebView {
       return;
     }
     byte[] url = to.trim().getBytes(StandardCharsets.UTF_8);
+    byte[] copy = body == null ? new byte[0] : body.clone();
     long form = 0;
-    if (page("postUrl") != null) Mac.nativePost(page.id(), form = ++posts, url, body == null ? new byte[0] : body.clone());
+    if (page("postUrl") != null) {
+      form = ++posts;
+      if (!dev.apksim.HostOs.MAC) Mac.savePost(page.id(), form, to.trim(), copy);
+      Mac.nativePost(page.id(), form, url, copy);
+    }
     load("postUrl", url, null, null, to.trim(), null, true, form);  // from here on it is a page's form
   }
 
@@ -683,6 +693,7 @@ final class SimWebView {
     comingAs = 0;
     served = base == null && (web(scheme(shownUrl)) || testPage(scheme(shownUrl)));
     busy();
+    if (!dev.apksim.HostOs.MAC && form != 0) Mac.armPost(loader().id(), form);
     Mac.nativeLoad(loader().id(), loads, data, mime, base, settings.getUserAgentString(), script(), settings.getJavaScriptEnabled(), dark(), form, item, gone != null, sent,
         settings.getDefaultTextEncodingName());
   }
@@ -814,6 +825,9 @@ final class SimWebView {
     boolean goesOn = loads(scheme) && !closed;
     if (goesOn && fetched(scheme)) openWeb();
     if (goesOn && main) {
+      if (redirect && !dev.apksim.HostOs.MAC && Mac.proxy != null) {
+        Mac.proxy.leads(new dev.apksim.net.PageProxy.Ask("GET", pageAt != null ? pageAt : "", Mac.mark(of, true), java.util.Map.of()), to);
+      }
       loading = undrawn = started = true;  // `settle` waits from here on
       coming = to;
       served = web(scheme) || testPage(scheme);
@@ -994,6 +1008,7 @@ final class SimWebView {
       }
       case Mac.EV_STARTED -> {  // the app hears of it once the page is there, or has failed
         if (n[2] == 0 && n[3] != loads) return;  // another load since
+        if (n[2] > 0 && n[2] < comingAs) return;  // already allowed a later link: this one's error must leave it loading
         boolean first = !started;
         loading = undrawn = started = true;
         coming = s[0];

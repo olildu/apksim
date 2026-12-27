@@ -2,10 +2,10 @@
 
 Agent reference notes. What a user sees is in `website/pages/limitations.md` "WebView pages".
 
-On an Apple Silicon Mac a page that an app gives to its WebView, as text (`loadData`, `loadDataWithBaseURL`, a `data:`
-address) or as a web address (issue 916), is loaded, laid out, scripted and drawn by the Mac's own WKWebView (issue 903, the first part of the roadmap's
+On an Apple Silicon Mac (WKWebView) and in the Linux image (WebKitGTK 4.1), a page that an app gives to its WebView, as text (`loadData`, `loadDataWithBaseURL`, a `data:`
+address) or as a web address (issue 916), is loaded, laid out, scripted and drawn by WebKit (issue 903, the first part of the roadmap's
 WebView work; issue 916 has the wider design). Before, `android.webkit.WebView` was Robolectric's `ShadowWebView`: it kept
-what it was given and loaded nothing. Linux, `apksim beam` and `--jvm -Dapksim.webview=false` still have that stand-in
+what it was given and loaded nothing. `apksim beam`, Linux images built with `--build-arg ENABLE_WEBVIEW=0`, and `--jvm -Dapksim.webview=false` still have that stand-in
 (`ShadowKnownGaps$ShadowAnnouncedWebView`), which says so once.
 
 **Pages have no dialogs yet, and `shouldInterceptRequest` is not called for this Mac's own addresses and sites WebKit takes only the real certificate for.** Each of these says so when an app meets it.
@@ -15,6 +15,7 @@ Message ports are missing without a word ("Not done" below).
 - `SimRunner.addLazyShadows` replaces three shadows, named as strings: `WebViewShadows$ShadowSimWebSettings` (the user agent), `$ShadowSimWebView` (no methods of its
   own but the package query, so the framework's own `WebView` class runs) and `$ShadowSimWebViewFactory`, whose
   `getProvider` makes the providers. The rest of the factory (storage, statics) answers as before; `CookieManager` is `ShadowSimCookieManager` (Cookies, below).
+- `SupportLibGlue`, `SimServiceWorkers`, `SimTracing`: "What androidx.webkit asks", below. The stand-in has them too (`$ShadowStandInWebViewFactory`).
 - `SimWebView`: the `WebViewProvider`, `ViewDelegate` and `ScrollDelegate` of one WebView, a `java.lang.reflect.Proxy` that
   looks for a method of its own by name, then for the framework's `PrivateAccess.super_NAME`, and else answers a default. A
   call in `NOT_YET` is said once on stderr (`[apksim] webview: WebView.X does nothing yet`).
@@ -29,6 +30,18 @@ Message ports are missing without a word ("Not done" below).
 - `JsBridge`: the script a page is given for each `addJavascriptInterface` object. A call is a `prompt()` whose text starts
   with a random prefix; the page's script stands still in it until Java answers, so the method's value is returned
   directly (0.6 ms a call, measured in the probe). `prompt()` works before and during the page's first script.
+
+**What androidx.webkit asks** (issue 1326). The library counts a feature as supported when the framework or the WebView has it, then
+calls the one that has it. Three things behind that were null, so an app that asked first still ended:
+- `WebView.getWebViewClassLoader()`. The library loads `org.chromium.support_lib_glue.SupportLibReflectionUtil` from it, the way into the WebView's half
+  (`SupportLibGlue`): handlers it casts to its own copies of Chromium's boundary interfaces, so methods go by name. Listed is `ALGORITHMIC_DARKENING` alone: "there" from Android 13 on, but
+  called only in the WebView's half. A feature is added to `SupportLibGlue.FEATURES` with its methods, never by itself. The class is in the runtime's jar under Chromium's name, so an app that looks for it in its
+  own loader finds it, which on a device it does not.
+- `ServiceWorkerController.getInstance()` (`SimServiceWorkers`): the settings are kept, nothing goes by them.
+- `TracingController.getInstance()` (`SimTracing`): starts, stops and refuses; the trace is `{"traceEvents":[]}`.
+
+Defaults, exceptions and their texts, and that a trace ends on the main thread after `stop` returned, are an API 37 emulator's. `WebViewProviderTest` calls every feature that
+androidx.webkit 1.16.0 says is there and fails for one it does not know. All of it is made at the first call and goes with the test (`WebViewShadows.reset`). CI runs that class with pages and with `-Dapksim.webview=false` (`ci-tests.sh`).
 
 **Nothing until it is needed.** No class of `dev.apksim.webview` is loaded by an app that has no WebView (but `WebViewShadows` for one that asks for `WebSettings.getDefaultUserAgent`), the library and
 WebKit only when a page is first loaded or a script evaluated (`webview-check.py` part `cost`). `loadUrl("about:blank")` in a
@@ -46,7 +59,9 @@ WebKit takes the page for hidden: `requestAnimationFrame` stopped after one fram
 
 `takeSnapshotWithConfiguration` gives the pixels, which `SimWebView.onDraw` draws as a Bitmap: `shot`, `record` and HWUI see
 a page as any other view. WebKit has no callback for "painted", so the page is looked at 60 times a second for 0.6 s after
-a change, 4 times a second for 5 s, then once a second; a picture equal to the last is dropped. While a page loads or its
+a change, 4 times a second for 5 s, then once a second; a picture equal to the last is dropped. A change while a look is already
+due within one 60 Hz step extends the 0.6 s window without cancelling that timer (`changed` in `webview.m`, `view_changed` in
+`webview_linux.c`): pushing it back on every 120 Hz scroll step starved snapshots until the fling ended. While a page loads or its
 picture is not drawn yet `Host.busy()` says so (`Host.drawingElsewhere`), so `settle` and `--snapshot` wait for it: from the app's
 load on, or from the moment a page is let go where a link leads. The end of the page before, which may come after that, does not end the
 wait (`coming`), nor does an address that page was refused while it still loaded. In a view nobody sees only a load from memory
@@ -254,7 +269,7 @@ time `stopLoading()` has its turn is there, so the app hears of it as if it had 
 WebKit never say that the first has ended, the held one runs once WebKit has no load any more, after 20 s at most
 (`release:of:`); no run of the tests came to that.
 
-**A load WebKit drops without a word.** Two cases, both of a load that never starts:
+**A load WebKit drops without a word.** Three cases of a load that never starts:
 - The app's, when a script of the page before goes elsewhere in the milliseconds between WebKit's decision and the start,
   even if that is refused. A page that does so every few milliseconds lost the app's load in most runs. WebKit lets go of the
   `WKNavigation` then, which `Dropped` tells of, and it is loaded again. After 100 times in a row in which
@@ -264,6 +279,13 @@ WebKit never say that the first has ended, the held one runs once WebKit has no 
 - The page's own, let go and then stopped by `window.stop()`, or followed by a move the app takes. WebKit keeps the
   `WKNavigation` of that one. So `expect:to:` looks after 0.25 s, asks the page's process for an answer, and after another
   0.25 s without a start takes it for ended: `onPageFinished`, and `settle` goes on.
+- A link the app allowed, left for another link before WebKit started it (issue 1303). `waitingLinks` keeps each
+  `PageLink` by decision, even if two have the same address. When WebKit reports a later link, `reports:` ends any
+  it skipped with the usual provisional cancellation. One that started gets WebKit's own failure instead. A page
+  that went elsewhere while the app was still answering (`lastLink` changed) gets no extra end for that first
+  question (`aPageThatChangesItsMindSettles`). A late start of the first can also reach Java after it allowed the
+  second. Both sides keep waiting for the newer decision.
+  `WebViewNavigationTest#slowLinkIsLeftForAnother` checks the order and `settle` even with no delay between the links.
 
 **A load of the app's whose address differs from the page's only behind the '#'.** To WebKit that is a move in the page, also for a
 base URL: the second of two `loadDataWithBaseURL("https://a/#x", ...)` was not loaded, nothing was heard of it and `settle` waited for good. A
@@ -486,7 +508,9 @@ elements without knowing of pages. It was one empty view before.
 - Without a `WebViewClient` a page's own navigation starts no other app, as it would on a device.
 - `isReload` is false for a page that reloads itself (`location.reload()`).
 - `shouldInterceptRequest` for localhost with a port or without a network, this Mac's own addresses, IPv6 literals, https names with an underscore and HSTS-preloaded hosts: known gap `webview-network`, at the first such request of a client that has such a method. `X-Requested-With` is not sent.
-- `ServiceWorkerController`'s client is never asked: a service worker's requests are asked of the page's view.
+- `ServiceWorkerController`'s client is never asked (said once): a service worker's requests are asked of the page's view. Its settings change nothing.
+- Algorithmic darkening is kept and read back, but WebKit has nothing that darkens a page without a dark theme of its own. A page that has one gets it by the app's theme (`SimWebView.dark`).
+- `setBlockNetworkLoads(false)` of a view's settings does not throw in an app without the `INTERNET` permission, as an API 37 emulator's does.
 - Back and forward: an answer to a form is never shown from a cache, and a page's own `history.back()` to one does nothing. A page's `history.back()` goes by
   WebKit's list, so it passes over texts and failed pages; `history.length` counts none of them either. Entries a page made without a touch are not
   skipped, as Chromium may do. Moves within a text, and of a frame, are not entries. WebKit's list is in the order pages came: after a restored entry was gone back to,
@@ -513,12 +537,33 @@ elements without knowing of pages. It was one empty view before.
   (`CollectionInfo`), a page's live regions as events, and a click listener added by script on an element that says nothing of it. Compared with a device
   for one page only.
 - An input method's `setSelection` does nothing in a `contenteditable`.
-- No console messages, find, zoom, `WebMessagePort`. `androidx.webkit`'s feature queries answer as before.
+- No console messages, find, zoom, `WebMessagePort`.
 - The `android.software.webview` feature is still absent.
 - WebKit is not Chromium: what a page can use and how it measures text differ. The viewport `meta` tag is ignored. The page's
   language (`Accept-Language` too), time zone and clock are the Mac's, not the simulated device's.
-- Linux and `beam`: the stand-in.
+- `beam` (and Linux images built with `--build-arg ENABLE_WEBVIEW=0`): the stand-in.
+- On Linux, `<video>` with H.264 inside a WebView does not play in the published image because Ubuntu's GStreamer H.264 plugins (`gstreamer1.0-libav`, `gstreamer1.0-plugins-bad`) pull in GPL/HEVC packages that the published image intentionally omits.
 - Not checked: beside an emulator (so neither what `wrap_content` does to `100vh`, which is from what is known of Chromium), in a visible window, in `apksim os`, on an Intel Mac, on macOS 14, in a signed release.
+
+## Linux (WebKitGTK 4.1)
+In the Linux Docker image (`docker/Dockerfile`, `ARG ENABLE_WEBVIEW=1`), `SimRunner` enables `WebViewShadows` whenever `work/runtime/libwebview.so` is present (and not `beamSandbox` or `-Dapksim.webview=false`). `libwebview.so` is compiled from `native/linux/webview_linux.c` against GTK 3 + WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`), paired with a WebProcess extension `work/runtime/webview-ext/libwebview_ext.so` (`native/linux/webview_ext_linux.c`). Both are built with `-fvisibility=hidden` and checked at image build time to export only the 38 `Java_dev_apksim_webview_Mac_native*` JNI entry points (`libwebview.so`) and `webkit_web_extension_initialize_with_user_data` (`libwebview_ext.so`), and import no `setlocale` (`gtk_disable_setlocale()` is called before `gtk_init_check()`). WebKitGTK runs with `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` inside the container (bubblewrap is unavailable in unprivileged containers), relying on the container boundary for isolation.
+
+- **Lazy Xvfb & thread:** If `DISPLAY` is unset when an app first loads a non-blank page or evaluates JS, `webview_linux.c` spawns a private `Xvfb -displayfd` child with `PR_SET_PDEATHSIG(SIGTERM)` so the kernel terminates Xvfb automatically on process exit (never `atexit(kill)`, which would trigger libX11's `XIOError` during `System.exit(0)`). All GTK and WebKitGTK calls run on one `apksim-webview-gtk` thread; JNI calls marshal work via `g_idle_add` and push events back to `nativeNextEvent`.
+  Xvfb writes the number and newline separately. A single read can get just the digits, then closing the pipe
+  makes the server's newline fail with EPIPE and Xvfb exits. Delaying the real server between writes reproduced
+  the blank page and missing callbacks in the Linux image. Read through the newline. The two reads share 3 s
+  under the main thread's 5 s watchdog, reserving 750 ms for a retry if the first child stalls. On failure report
+  the stage and the last 2 KiB of Xvfb's stderr, reap the child and try once more if time remains. Keep stdout
+  free for instrumentation results. An existing DISPLAY is the caller's and is never replaced.
+- **When the page stays.** A page that tries to replace itself with a `data:` address (`do_decide_ready`) and a
+  main-frame load that ends in a download (`on_load_failed`) both need a picture after cancellation, as in
+  `expect_start_cb`. `SimWebView.endsWithout` clears `loading`, but only the picture clears `undrawn`. Without
+  `force_frame`, identical pixels were dropped and `settle` kept waiting. `aPageThatChangesItsMindSettles` and
+  `aLoadWithoutAPageLeavesTheOneThereIs` wait for the first picture before navigating so a late one cannot hide this.
+- **Isolated world & extension (`webview_ext_linux.c`):** Hosts one persistent `WebKitScriptWorld` (`g_watch_world`), injects `PageScripts.WATCH` and a `__apksimPost` -> `WebKitUserMessage("page")` bridge into every frame via `window-object-cleared`, rewrites subresource `file://` requests to `apksim-file://` while keeping `file://` as `location.href` for main-frame loads, tags HTTP/HTTPS requests with `X-Apksim-View` via a per-process `<rules_dir>/mark-<page_id>`, strips `X-Apksim-Post` on redirects and non-document requests, evaluates scripts via `WebKitUserMessage("eval")` without forcing user activation, and classifies iframes, `<a download>`, and POST forms (only on form submissions, using `getAttribute` and checking form `target` against named frames) via `WebKitUserMessage("is-subframe")`.
+- **Network & SOCKS5 (`PageProxy` / `PageReader`):** Before `nativeOpen`, a content filter blocks `^https?:` and `^wss?:` and a dead SOCKS5 proxy (`127.0.0.1:1`) prevents any leak. After `nativeOpen`, `WebKitNetworkProxySettings` routes all HTTP/HTTPS/WS/WSS traffic through `PageProxy` via authenticated RFC 1928/1929 SOCKS5 (`Conn.socks`), preserving HTTP/2 unless `shouldInterceptRequest` or an armed POST requires `PageReader`. Relayed unverified TLS is disabled on `Conn.socks` because WebKitGTK ignores TLS errors and relies on `PageProxy` to verify every upstream certificate. Because SOCKS5 proxies `localhost` directly through `PageProxy`, `SimWebView.handles()` returns `Set.of()` on Linux (`PageHandled` is not needed for `localhost`, and `PageReader` sends `Connection: close` on Linux `localhost` answers to avoid libsoup 3 hanging on a TCP RST of a reused keep-alive TLS socket). `WebView.postUrl` and form resubmissions arm a one-time origin-bound body in `PageProxy` right before `nativeLoad` (closing open H2 SOCKS5 pipes to the POST's target host:port and retiring others with GOAWAY so the load enters `PageReader`) and pass `X-Apksim-Post: <proxy_password>:<form_id>`, which `PageReader` strips, validates, and rewrites into a real HTTP `POST` (stripped on redirects including 307/308, so 307/308 redirects after `postUrl` drop the body). `on_local_scheme` checks the top document's scheme and any `Referer` header for `content://` and `apksim-file://` subresources (`WebKitURISchemeRequest` in WebKitGTK 4.1 does not expose the requesting `WebKitFrame` or `WebKitSecurityOrigin`, so a `referrerpolicy="no-referrer"` web iframe inside a local `file://` page is not distinguishable from its parent local document).
+- **Input & dialogs:** Taps run `PageScripts.PAGE` touch events via `WebKitUserMessage("eval")` followed by a trusted `XTest` mouse click synchronized on `button-release-event` (temporarily growing `wrap_content` windows around the click and restoring `apply_size` before measurement). Native GTK `run-file-chooser`, `run-color-chooser`, and `context-menu` signals are cancelled/suppressed so no modal GTK window ever appears on Xvfb.
+- **Verification (arm64 Linux image, 2026-12):** 199/199 non-video tests pass across all 8 WebView androidTest suites (`WebViewPageTest` 28/28, `WebViewProviderTest` 3/3, `WebViewNavigationTest` 25/25, `WebViewInputTest` 45/45 including `wrap_content` tap, `WebViewNetworkTest` 58/58, `WebViewFilesTest` 8/8 non-video, `WebViewInterceptTest` 15/15 non-video, `WebViewLocalhostTest` 17/17 non-video), plus `PageProxyCheck` on Linux, `known-gaps-check.py`, `apksim://webview` screenshot pixel check (`ci-smoke.sh`), and 7 suites (`WebViewPageTest`, `WebViewProviderTest`, `WebViewNavigationTest`, `WebViewInputTest`, `WebViewFilesTest`, `WebViewInterceptTest`, `WebViewLocalhostTest`) in `ci-tests.sh`. Image delta: ~115 MB compressed (`~680 MB` vs `~565 MB` with `ENABLE_WEBVIEW=0`).
 
 ## Checks and costs
 `scripts/webview-check.py` (a Mac with somebody logged in; `skipped` elsewhere, so CI does not run it), over

@@ -299,7 +299,7 @@ final class ElfLoader {
           Path sys = syslibDir();
           if (sys != null && IMPLEMENTED_SYSTEM_LIBS.contains(soName) && Files.isRegularFile(sys.resolve(soName))) return 0;
         }
-        throw new UnsatisfiedLinkError(ABI_DIR + soName + " is not in the APK");
+        throw absent(soName);
       }
       return open(so.toString(), so, dir, null);
     } catch (IOException e) {
@@ -377,6 +377,70 @@ final class ElfLoader {
     }
   }
 
+  /** Marks the reason below, for EngineHint: what is missing is in the build of the app, not in apksim. */
+  static final String OTHER_ABI = " only: this computer runs ";
+
+  /** For {@link #otherAbiOnly}: every library the APK (its splits, those left out for their ABI too) has, by its file name, with its ABIs. */
+  private static volatile java.util.Map<String, java.util.Set<String>> packaged;
+
+  /** Why the last library was missing that the APK has for other CPUs only. Not in {@link #refused}: an optional one would replace what matters. */
+  private static volatile String absent;
+
+  /** HotSpot's words for a native method without a body, 'void a.B.c()', but not the framework's: that one is apksim's to have. */
+  private static final java.util.regex.Pattern UNBOUND =
+      java.util.regex.Pattern.compile("'\\S+ (?!(?:android|com\\.android|dalvik|libcore|java|javax|jdk|sun)\\.).*");
+
+  private static UnsatisfiedLinkError absent(String soName) {
+    String why = otherAbiOnly(soName);
+    if (why == null) return new UnsatisfiedLinkError(ABI_DIR + soName + " is not in the APK");
+    // Said now too, once a run: a library helper often catches this error and the app dies of something else later.
+    KnownGaps.note("native-abi", why);
+    absent = why;
+    return new UnsatisfiedLinkError(why);
+  }
+
+  /**
+   * Why {@code soName} is missing when the APK has it for other CPUs and not for this one, as an arm64-only build has on
+   * x86_64 Linux; else null. Asked only once a library is missing: it opens the APK, the first time. Without the class's
+   * lock: a crash asks too, and another thread may hold that for good in a JNI_OnLoad.
+   */
+  private static String otherAbiOnly(String soName) {
+    java.util.Map<String, java.util.Set<String>> all = packaged;
+    if (all == null) {
+      java.util.Map<String, java.util.Set<String>> found = new java.util.HashMap<>();
+      java.util.List<Path> apks = new java.util.ArrayList<>();
+      apks.add(Path.of(System.getProperty("apksim.apk")));
+      Splits.Apks set = Splits.current();
+      if (set != null) {
+        apks.addAll(set.splits());
+        apks.addAll(set.others());
+      }
+      for (Path apk : apks) {
+        try (ZipFile zip = new ZipFile(apk.toFile())) {
+          for (Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements(); ) {
+            String entry = e.nextElement().getName();
+            if (!entry.startsWith("lib/")) continue;  // most of a large APK, on the app's thread
+            java.util.regex.Matcher m = LIBRARY.matcher(entry);
+            if (m.matches()) found.computeIfAbsent(m.group(2), n -> new java.util.TreeSet<>()).add(m.group(1));
+          }
+        } catch (IOException ignored) {
+          // Gone or being replaced: the plain reason then.
+        }
+      }
+      packaged = all = found;
+    }
+    java.util.Set<String> abis = all.get(soName);
+    String own = HostOs.apkAbi();
+    if (abis == null || abis.contains(own)) return null;
+    return ABI_DIR + soName + " is not in the APK, which has it for " + String.join(", ", abis) + OTHER_ABI + own
+        + " native code. If the app needs it, use a build with " + own + " libraries"
+        + (abis.contains("arm64-v8a") ? ", or an arm64 computer" : abis.contains("x86_64") ? ", or an x86_64 Linux computer" : "");
+  }
+
+  private static final java.util.regex.Pattern LIBRARY =
+      java.util.regex.Pattern.compile("lib/(armeabi|armeabi-v7a|arm64-v8a|x86|x86_64|riscv64)/([^/]+\\.so)");
+  private static final java.util.regex.Pattern LIBRARY_NAME = java.util.regex.Pattern.compile("lib[\\w.+-]+?\\.so\\b");
+
   /** The last library of the app's that would not load here, and why. */
   private static volatile String[] refused;
 
@@ -389,31 +453,42 @@ final class ElfLoader {
    * For the exit line after a crash with {@code t}: why the library it names did not load, or null when it names none, or
    * says so itself. A loader helper (ReLinker, SoLoader) catches the UnsatisfiedLinkError with the reason and
    * throws its own exception later, which guesses at another: Flutter's "Could not find 'libflutter.so'. Looked for:
-   * [armeabi-v7a]" stood last in the log of an app that only lacked a GLES library. For that one the reason is said again
-   * whatever {@code t} says, as it is what to do about it.
+   * [armeabi-v7a]" stood last in the log of an app that only lacked a GLES library. For that one, and for a library the APK
+   * has for other CPUs only, the reason is said again whatever {@code t} says, as it is what to do about it. The second is
+   * also looked for in the APK when no load was refused: SoLoader (React Native) finds no file and never asks for one. And
+   * it is said for a native method of the app's without a body, which a library whose failed load was ignored would have had.
    */
   static String refusal(Throwable t) {
     String[] last = refused;
-    if (last == null) return null;
-    String name = last[0], why = last[1];
-    boolean about = false;
+    String name = last == null ? null : last[0], why = last == null ? null : last[1];
+    boolean about = false, unbound = false;
+    String other = null;
     int depth = 0;
     for (Throwable x = t; x != null && depth++ < 20; x = x.getCause()) {
       String m = x.getMessage();
       if (m == null) continue;
-      if (m.contains(why) && !why.contains(GLES)) return null;
-      about |= m.contains(name);
+      unbound |= x instanceof UnsatisfiedLinkError && UNBOUND.matcher(m).matches();
+      if (last != null) {
+        if (m.contains(why) && !why.contains(GLES)) return null;
+        about |= m.contains(name);
+      }
+      java.util.regex.Matcher named = LIBRARY_NAME.matcher(m);
+      while (other == null && named.find()) other = otherAbiOnly(named.group());
     }
-    return !about ? null : why.contains(name) ? why : name + ": " + why;
+    if (about) return why.contains(name) ? why : name + ": " + why;
+    return other != null || !unbound ? other : absent;
   }
 
   /** native/elfloader.c's words where a library needs the OpenGL ES library that this Mac lacks or cannot load. */
   private static final String GLES = " draws with OpenGL ES";
 
-  /** Whether the crash with {@code t} is an app's that found no OpenGL ES library: what is missing is on this Mac, not in apksim. */
-  static boolean lacksGles(Throwable t) {
+  /**
+   * Whether the crash with {@code t} is over what this computer or this build of the app lacks, not apksim: an OpenGL ES
+   * library on this Mac, or the app's own libraries for this CPU. The exit line says what to do, and another engine is no help.
+   */
+  static boolean notApksims(Throwable t) {
     String why = refusal(t);
-    return why != null && why.contains(GLES);
+    return why != null && (why.contains(GLES) || why.contains(OTHER_ABI));
   }
 
   private static String id(ClassLoader l) {
@@ -611,7 +686,7 @@ final class ElfLoader {
   /** Space 0 marks the app's own libraries. */
   private static native long nativeLoad(String path, String searchDir, long space);
 
-  /** Runs JNI_OnLoad (the library's, else the first among those it needs) once for this library, resolving classes in {@code loader}. */
+  /** Runs JNI_OnLoad (the library's, else the first among those it needs) once for this library, resolving classes in {@code loader}; throws UnsatisfiedLinkError when it refused, now or before. */
   private static native void nativeOnLoad(long handle, ClassLoader loader);
 
   /** This library and its transitive DT_NEEDED dependencies, breadth first. */

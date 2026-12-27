@@ -14,8 +14,10 @@ javac --release 11 -nowarn -cp "$ANDROID_JAR" -d "$OUT/classes" $(find "$HERE/sr
 (cd "$OUT/classes" && jar cf "$OUT/in.jar" .)
 mkdir -p "$OUT/dex"
 java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 26 --lib "$ANDROID_JAR" --output "$OUT/dex" "$OUT/in.jar"
+# The resources (res/): a bool whose value depends on the API level (values-v34).
+"$BT/aapt2" compile --dir "$HERE/res" -o "$OUT/res.zip"
 package() {  # MANIFEST APK
-  "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest "$1"
+  "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest "$1" "$OUT/res.zip"
   (cd "$OUT/dex" && zip -q -X "$OUT/base.apk" classes.dex)
   cp "$OUT/base.apk" "$HERE/$2"
   echo "wrote $2, build-tools $(basename "$BT")"
@@ -25,6 +27,10 @@ package "$HERE/AndroidManifest.xml" manifest-fixture.apk
 sed 's/<application /<application android:process=":app" /' "$HERE/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 grep -q 'android:process=":app"' "$OUT/AndroidManifest.xml"
 package "$OUT/AndroidManifest.xml" manifest-fixture-process.apk
+# The same app without the application's enableOnBackInvokedCallback: the default for targetSdk 36 and up (on).
+sed '/<application /,/enableOnBackInvokedCallback="false">/ s/ *android:enableOnBackInvokedCallback="false"//' "$HERE/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+[[ "$(grep -c 'enableOnBackInvokedCallback="false"' "$OUT/AndroidManifest.xml")" == 1 ]]  # the activity-alias keeps its own
+package "$OUT/AndroidManifest.xml" manifest-fixture-default-back.apk
 # The test APK: its own class only.
 javac --release 11 -nowarn -cp "$ANDROID_JAR:$OUT/classes:$ROOT/work/lib/junit-4.13.2.jar:$ROOT/work/lib/monitor-1.8.0.jar" \
   -d "$OUT/testclasses" $(find "$HERE/test/src" -name "*.java")

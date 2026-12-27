@@ -869,6 +869,7 @@ static const char *check_system_lib_path(const char *zpath) {
 
 // hostfixture.c
 const char *check_numbers(void);
+const char *check_sqrtl_ieee(void);
 const char *check_locale(void);
 const char *check_glob(const char *dir);
 const char *check_traceme(void);
@@ -882,6 +883,7 @@ const char *check_attributes(const char *dir);
 const char *check_pushed(const char *dir);
 const char *check_char_devices(void);
 const char *check_unix_rights(void);
+const char *check_multinetwork_dns(void);
 // processorfixture.c
 const char *check_processors(void);
 const char *check_kernel_files(void);
@@ -921,6 +923,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
                   : !strcmp(name, "scans")        ? check_scans(dir)
                   : !strcmp(name, "wideText")     ? check_wide_text()
                   : !strcmp(name, "numbers")      ? check_numbers()
+                  : !strcmp(name, "sqrtlIeee")    ? check_sqrtl_ieee()
                   : !strcmp(name, "locale")       ? check_locale()
                   : !strcmp(name, "glob")         ? check_glob(dir)
                   : !strcmp(name, "traceme")      ? check_traceme()
@@ -959,6 +962,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
                   : !strcmp(name, "charDevices")  ? check_char_devices()
                   : !strcmp(name, "systemLibPath") ? check_system_lib_path(dir)
                   : !strcmp(name, "unixRights")   ? check_unix_rights()
+                  : !strcmp(name, "multinetworkDns") ? check_multinetwork_dns()
                                                   : "no such check";
   (*env)->ReleaseStringUTFChars(env, jname, name);
   (*env)->ReleaseStringUTFChars(env, jdir, dir);

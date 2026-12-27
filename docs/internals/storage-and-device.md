@@ -6,8 +6,15 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 ## Code notes
 - `Storage`: per-PID scratch under `work/tmp` (swept on next launch) and persistent app data under
   `work/cache/data/<pkg>/default` (or `instance-N` when several run); `--fresh` empties the slot it takes first.
+  `--data-slots NAME` takes `NAME-0`, `NAME-1`, ... instead. The launcher and `Storage.slotError` reserve
+  `instance`: with `instance-0` held, a second named launch could clear an ordinary launch's `instance-1` and
+  `instance-1.device`. Both `peekDataDir` (the early locale read) and `dataDir` check the name and the exact slot
+  a restart hands back. Ordinary restarts take `default` or `instance-N` from 1 up, never an old `instance-0`.
+  No folders move. `scripts/check-data-slots.py` holds the first slots from another process (CI quick checks).
   `work/` is a checkout's state folder; an installed release's is `~/Library/Application Support/apksim` (a space in
   the path; launch.md "State folders"), and data slots and their `.device/` folders are under its `cache/data` the same way.
+  For per-APK training only, `Storage.slotParent` takes a stage directory under `STATE/tmp` from the builder
+  (launch.md "Per-APK AOT cache"). A missing or linked stage fails the launch before it can take a saved slot.
   `SlotDevice`: what a device keeps outside the app's data, beside the slot in `<slot>.device/`, taken with the slot
   before `Application.attachBaseContext` (`ShadowSimApplication.callAttach` -> `Host.usePersistentDataDir`, warm or
   cold, together with `Build`/serial, `ANDROID_ID`, and atomic `PackageInfo.firstInstallTime`/`lastUpdateTime` in
@@ -23,7 +30,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   a JVM shutdown hook for SIGTERM and the app's System.exit), as no write hook exists, and written a
   last time by `SlotDevice.close` at the start of `SimTestEnvironment.resetState`, which then ends it: the reset puts the
   defaults back, and a flush after it (the warm client hanging up after Host.run threw) erased the file; not
-  animator_duration_scale or font_scale, which `animscale`/`fontscale` own). Apps keep a device id in /sdcard and a
+  animator_duration_scale or font_scale, which `animscale`/`fontscale` own). `app-locales.properties` holds the app-level locales set through LocaleManager, by package. Apps keep a device id in /sdcard and a
   setup-done flag in Settings.Global on purpose; before, every launch lost them. `--fresh`, `ctl.py erase` and serve's
   cleanup clear it with the slot; `--sdcard-file PATH=text:TEXT|BASE64` (repeatable; `SdcardSeeds`, 64 KB a file, 72 KB in all, inline so serve and beam allow it) writes a file into the slot's `sdcard/` before onCreate, over what the slot had; `--data-file PATH=text:TEXT|BASE64` (issue 752; `DataSeeds`, `SlotDevice.seedDataFiles`) does the same into the app's own data, the slot itself, under `DataSeeds.DIRS` (the folders `TabFiles` takes), sharing those limits; unlike the other seeds it is written again when the app restarts itself (the issue asks for it, so the app's own change to the file is undone, except for an explicit task restore via `kill-restore`, which skips seeding); it deletes a preference file's `.bak` and a database's `-journal`/`-wal`/`-shm` first (`DataSeeds.stale`), never writes through a link the app made, and runs in running instances only; what the app reads in `attachBaseContext` comes before it (the slot is not linked in yet), and a preferences file opened there stays in ContextImpl's per-process cache, so `onCreate` misses the seed too and a later `apply()` rewrites the file (from the code, not run; any persisted preference has this limit). Checked: `scripts/slot-check.sh`; (the rewrite after `apksim://exit?kind=restart` and the `.bak` removal included); by hand, the journal and `-wal` removal, the refusals and a linked `files`; not driven through a serve or beam session. Not done: a tab message that relaunches the app in its session (issue 752's second part). `--broadcast 'ACTION;es|ez|ei|el|ef:K=V'` (repeatable, 64 at most, 1024 characters each: issue 422, each costs one ordered `sendBroadcast` before the first activity, and the `i` message says `maxBroadcasts`; `LaunchBroadcasts`, from `Host.run` just before the start activity, so after Application.onCreate; ordered, package-set, runtime and manifest receivers; logs `[apksim] broadcast ACTION: result=N`; the test app's `ComposeApp` has a `dev.apksim.testapp.SET_FLAG` receiver) sends one to the app; `--setting NS:KEY=VALUE` (repeatable) sets a value before onCreate, kept like a
   `settings put`, and in test runs at each test's setup (one for animator_duration_scale or font_scale runs the
@@ -33,6 +40,13 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   so the test's activities get it too). Test runs otherwise start each test from a clean device.
   `scripts/slot-check.sh` checks it (CI: `ci-smoke.sh`). Files written beside their final name and renamed into place get `Storage.tmpTag()`, PID plus a random part:
   containers sharing a cache volume repeat PIDs (the image's JVM is PID 1).
+- Special access (host.md) in running instances. `SpecialAccess.install` restores the slot's Secure values before
+  Application.onCreate. The private apksim_overlay_allowed_PACKAGE value feeds ShadowSettings and the overlay app
+  op. Accessibility uses enabled_accessibility_services (colon-separated components) and accessibility_enabled.
+  A service needs the AccessibilityService intent filter and BIND_ACCESSIBILITY_SERVICE on the service. Its metadata
+  feeds AccessibilityServiceInfo. Changing one keeps other entries and the simulated screen reader, and the manager
+  stays enabled for UiAutomation and LateTrees too. No binding, event dispatch to the APK or live sync from shell
+  settings writes. `--fresh` clears the values with the slot.
 - `DeviceSettings`: the 37 settings of the probe's list that every device has and Robolectric lacks (the brightness, the
   rotation lock, `accessibility_enabled`, `default_input_method`, `device_name`...), so `getInt` without a default no
   longer throws SettingNotFoundException. `seed` puts them straight into the shadows' maps where nothing is there yet:
@@ -44,7 +58,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   (networks are published for other reasons too, and what a test, the app or `--setting` wrote stays); `ui_night_mode` from `--appearance` and
   `appearance`; `zen_mode` from `setInterruptionFilter`; `adb_enabled` from `--adb`; `device_name` from `--build MODEL`. Those but the last are `LIVE`:
   never kept in a slot nor read from one (last launch's airplane mode would come back), though `--setting` of one applies
-  until its state changes, again after an app restarts its own process (`Restarts`; `scripts/slot-check.sh`). The default sounds are Uris of the emulator's files, which MediaStore here does not have: `getRingtone` and
+  until its state changes, again after an app restarts its own process (`Restarts`; `scripts/slot-check.sh`). Settings.System `show_touches` is LIVE
+  the other way round: Show taps (`TapSpots`) follows the setting, which has no value until something writes it, as on a device,
+  and is off again at the next launch. The default sounds are Uris of the emulator's files, which MediaStore here does not have: `getRingtone` and
   `MediaPlayer.create` of one are null as before, opening one is a FileNotFoundException. Writing a key does not move what it
   stands for (`settings put global airplane_mode_on 1` leaves the network up, as on a device). `DeviceDefaultsTest`; by hand, the options and that a relaunch
   starts from its own state.
@@ -80,7 +96,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Robolectric's temp folders). `getExternalFilesDir(null)` is Robolectric's `.../Android/data/PKG` (a device adds
   `/files`), before and after. `apksim://slot`'s "paths:" and "fileops:" lines (mkdir, write, rename, list, copy,
   canonical and real paths, the parent and `..`, a SQLite database, delete in external storage), `scripts/slot-check.sh`
-  (also with `APKSIM_DEVICE_PATHS=0`).
+  (also with `APKSIM_DEVICE_PATHS=0`). `SlotStateActivity` runs the file checks once in `onCreate`, in a new
+  temporary directory under the external root. It checks the canonical path against that root and the generated
+  name. The script seeds a file in the old `/sdcard/apksim-fileops` folder and checks its bytes on first display,
+  after Write redraws the screen and with device paths off.
 - On a Mac the same library makes `tmpfile()` streams in the instance's scratch folder (the launcher passes
   `java.io.tmpdir` as `APKSIM_TMPFILE_DIR`). Darwin's `tmpfile` blocks signals and restores the calling thread's mask
   across all threads. Overlapping calls, as when two database queries allocate `CursorWindow`s, can leave the JVM
@@ -189,11 +208,16 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     `.trashed-...` and out of every listing unless asked for (`QUERY_ARG_MATCH_PENDING`, `setIncludePending`, an item's
     own Uri); read-only columns ignored; a strict projection, and a strict grammar for selections and sort orders (a
     `LIMIT` in one throws); query Bundles (SQL and column sorts, limit, offset) and `?limit=`; GENERATION_ADDED/MODIFIED.
+  - An item needs a decimal ID that fits in a nonnegative `long`. A collection with a trailing slash still works
+    for queries, inserts and `getType`. For updates and deletes that slash could mean an empty ID, which
+    `getPathSegments` drops, so `mutationTarget` refuses it before selecting rows. An external file can have the
+    same ID as a system sound. For `internal`, `openFile` refuses the open and `matching` skips the external
+    ownership check. `MediaStoreTargetTest` checks these cases in fresh test storage.
   - Who sees what: an app its own rows; others' images, videos and sounds with `READ_MEDIA_*` (`READ_EXTERNAL_STORAGE`
     below a targetSdk of 33); everything with all-files access. Writing to another's throws RecoverableSecurityException
     where the app may read it, SecurityException else. Others' means put there from outside the app (`adb push`,
     `--sdcard-file`, a file pushed from a shared tab: `markPushed`, an extended attribute, so a file system without those makes it the app's).
-  - The files are the truth (`sync`): each answer first walks `/sdcard` (not `Android/`), adds what the app wrote with
+  - The files are the truth (`sync`): each answer but one item's (below) first walks `/sdcard` (not `Android/`), adds what the app wrote with
     `File` or adb pushed, reads again what changed and drops what is gone. A device's scanner does that on its own a moment
     later, so here a row is never late. A file behind a dot or a `.nomedia` is a row of no media type.
     Size and dates always; WIDTH, HEIGHT, DURATION, ORIENTATION, BITRATE, tags from the file (`MediaFacts`, `BitmapFactory`
@@ -223,7 +247,18 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     `getCacheSizeBytes` (the real size of the app's cache) and `getAllocatableBytes` (what `StatFs` says is available, less
     the 5%, at most 500 MB, the system keeps).
   - There is no index kept up behind the app's back: each call compares the rows with the files. With 3,000 pictures
-    (M-series Mac) the first query after they arrive reads them all in 1.1 s, and each later one takes about 27 ms.
+    (M-series Mac) the first query after they arrive reads them all in about 1 s, and each later list query takes about 25 ms.
+    One item, opened, asked for a thumbnail or queried by its Uri without a selection, is answered from its row without the walk
+    while that row agrees with its own file (`agrees`): seen before, a regular file, the same size and time, and its real
+    path the row's to the letter. The last tells a rename of only the case (where the file system ignores case; where it
+    does not, the old path is gone) and a folder replaced by a link, which the walk does not follow. Anything else takes
+    the walk. Opening one of 3,000 pictures went from 25 ms to 0.4, its query from 25 to 0.2, a 64x64 thumbnail from 27 to
+    1.2, and 200 opens by 8 threads from 5.7 s to 0.04; `insert`, `update`, `delete` and list queries walk as before.
+    So opening an item does not find an unrelated change made by path: its row, its generation and the call to
+    observers come with the next answer that walks (a list query, `getGeneration`, a scan). A device's open scans nothing
+    either. A `.nomedia` added beside a listed file changes that file's row in neither case.
+    Known limit: on a Linux host whose `/sdcard` is a bind mount of a file system that ignores case (a Mac folder in Docker), `realpath`
+    answers the case it was asked for, so an item renamed only in case keeps its old name until the next walk.
   - What tells a pushed file from the app's own is the extended attribute `user.apksim.pushed`, which the app's own calls do not show or remove (robolectric-overrides.md). A file system without user attributes
     keeps none: the file is then listed without READ_MEDIA_*, and the log says so once.
   - `MediaStoreTest` in the suite states a device's behaviour; `scripts/slot-check.sh` has the download that outlives its

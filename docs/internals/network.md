@@ -44,6 +44,10 @@ its certificate). Any option turns it on; without one, the hooks cost one static
   changes the route of (`Net.rulesChanged`), as conditions do when they begin; `network reconnect` closes all.
   `rec on net` in a running app closes nothing: connections already open stay unread (HPACK needs a connection
   from its first block) and the answer says how many.
+- The tap emits a WebSocket upgrade once, at the 101. Its entry shares `TapWebSocket.messages` with the decoder.
+  After appending a complete message and trimming the list, `TapWebSocket.add` calls `Net.changed` in live mode.
+  Otherwise a message after the previous save could stay in memory even on exit. `TapCheck websocket-save`
+  reads the HAR after two automatic saves and the exit flush, with just that one request.
 - `network failures` counts a failed connect per request, not per address (`NetFailures.attempt`/`connected`/`failed`,
   issue 740: on a host with no IPv6 route every dual-stack request listed its AAAA address while IPv4 worked). The
   socket layer sees one connect per address, so a failure is held until nothing can take it back: another address of
@@ -53,6 +57,12 @@ its certificate). Any option turns it on; without one, the hooks cost one static
   fail and the ones through the engine are accounted alike. Two requests failing on different addresses of one host at
   once merge into one. The same address failing again, or a connect later than that, is a request of its own. Not done:
   inspector rows and recordings stay per connect, as they happened.
+- A reply can arrive between `Tap.unfinished` and the recording's copy of completed entries. The first unfinished
+  copy gives the exchange (`Tap.Ex`) a token shared with later copies and the final entry. Two requests decoded
+  from one chunk can share even their start time. `Recording.appendPending` indexes the pending tokens and drops
+  a copy only if this save or flight recording includes its final entry. With nothing pending it skips the scan.
+  Both tap waits stay outside the recording lock. `HarSnapshotCheck` in `scripts/check-net-tap.sh` queues a reply
+  in that gap for both exports, including identical requests, partial HTTP/2 bodies and a reset.
 - Where it hooks (measured: the owner's R8 build has no `okhttp3/OkHttpClient$Builder`, R8 renamed OkHttp): the
   translator sends app calls to JDK APIs, which R8 never renames, to `dev.apksim.net.Net` (`MethodTranslator.NET_HOOKS`):
   `Socket.connect`, `Socket.getInputStream`/`getOutputStream` (the tap's seam: the stream is wrapped, never the
@@ -102,7 +112,7 @@ its certificate). Any option turns it on; without one, the hooks cost one static
 - What a device's system server has already sent or sends at once, which Robolectric never does (issue 96: an app's
   coroutine awaiting a sticky broadcast or a network callback waited for ever, no exception): `SystemBroadcasts` keeps
   the sticky WIFI_STATE_CHANGED, Wi-Fi NETWORK_STATE_CHANGED, CONNECTIVITY_ACTION (from ConnectivityManager, again on every
-  `network offline|online` and HostNetworks install, which publishes nothing under `--network-profile offline`) and
+  `network offline|online|airplane-off` and HostNetworks install, which publishes nothing under `--network-profile offline`) and
   ACTION_BATTERY_CHANGED (full, not charging; BatteryManager reads it: storage-and-device.md "System state an app reads"), and
   RINGER_MODE_CHANGED (again when `setRingerMode` changes it),
   ACTION_SCO_AUDIO_STATE_UPDATED (disconnected) and USB_STATE (nothing connected) with an API 37 emulator's extras, set before Application.onCreate and the providers InstallState creates,
@@ -155,6 +165,23 @@ its certificate). Any option turns it on; without one, the hooks cost one static
   failed for an unmatched request gets a failure bundle with `--bundles`, through `Bundles.listenerFailure`); a test
   changes conditions with `executeShellCommand("apksim network offline")`. Recording launches cold (its sandbox must
   allow writing the file and `FILE.apksim-tmp`, and only those, not the folder); replay and conditions launch warm.
+- **Saving a recording** (`Recording.save`, 300 ms after an exchange): the file is byte for byte
+  `Json.write(harRoot(...))` of all entries, but what the last save encoded is copied from the file it left, by the
+  range each entry stands at there, so a save costs the encoding of what is new and a bulk copy
+  (plain JVM, C1, five new exchanges of 50 KB: among 200, 96 ms before and 5 after; among 500, 222 and 10; among 2,000, 893 and 32, where the
+  JVM's heap also grew by 526 MB for a moment and now by 2).
+  A range is kept only for an entry that can no longer change: not one with WebSocket messages, which still come,
+  nor an unfinished one, which is made anew for each save. Nothing else of an entry may change once `add` has it. The
+  file is trusted only while its device, inode, size and both times are what they were after the rename, looked at
+  before the copy and after it: cut short, written over, replaced or deleted, everything is encoded again, as it is
+  when a copy fails. It is opened for the copy alone, so no descriptor stays open, and read rather than mapped
+  (`transferTo` maps on the Mac, where a file cut short meanwhile is a fault), and not through a `FileChannel`, which an
+  interrupted thread closes: an app that crashes on one still has its last exchanges saved. The recording's lock is held for the list
+  of entries and the parts around them, not for the encoding, so the tap's `add` does not wait for a save. In a folder
+  the sandbox lets no app read (Documents, Desktop) the file cannot be copied from, and each save encodes all of it. A
+  write of the same length within the file system's clock tick after a save (a few ms on Linux) would go unseen.
+  `scripts/check-har-save.sh` (`HarSaveCheck`, CI quick checks): random runs against the whole encoding, with the file
+  spoiled between saves and during them, and saves that fail.
 - `--network-unmatched fetch:OUT` (with `--network replay IN`; docs/network.md "Fetching what a recording lacks"): a
   request IN lacks is sent to the real server by the engine (`NetEngine.fetch`: its own connection, the system's DNS via
   `NetResolver.systemLookup`, `--network-host` honoured, the app's TLS factory), answered with `X-Apksim-Replay: fetched`
@@ -168,6 +195,11 @@ its certificate). Any option turns it on; without one, the hooks cost one static
   logged once per host, counted in the status line, `log._apksimNotKept` and crawl.json's `network.not_kept`). Before,
   a replayed login left the app without its cookie and the server's 401 to every later fetch was frozen.
   `scripts/check-net-fetch.sh` (`FetchCheck`, CI quick checks).
+- `network save` forces its own write under `Net.saveLock`. `Recording.save` returns the entry count from the snapshot
+  it renamed into place. Reading the live count afterwards could include newer exchanges and miss unfinished ones.
+  On a HAR write or rename failure, `Net.save` marks the reply failed and restores `dirty` for a retry. The optional
+  fetch sidecar still has its own warning. `NetSaveCheck` in `scripts/check-net-fetch.sh` covers both file modes,
+  failed writes and renames, retries and an entry added during encoding.
 - A connect that fails before any request (a mapped host nothing listens on, a host the sandbox refuses) is an entry:
   `CONNECT host:port` with `_apksimError: "connect failed: EXCEPTION"` (`Net.connectFailed`, from the engine's
   `connectUpstream` and the tap's `finish`); replaying, a connect to a host and port with such entries and no answer
@@ -207,48 +239,56 @@ for WebKit pages (webview.md).
 ## The page proxy
 `net/PageProxy` is the way a WebView's pages reach the network (issue 916), started by the first one that needs it: webview.md "The network" has
 what WebKit is told, and what of it goes round the proxy. WebKit loads pages in processes of its own, outside this JVM and its
-sandbox, and can be told to use a proxy: it then sends `CONNECT host:port` for every connection, plain http and WebSockets
-too, and looks no name up itself.
+sandbox, and can be told to use a proxy: on macOS it sends `CONNECT host:port` for every connection (plain http and WebSockets
+too), and on Linux (`native/linux/webview_linux.c`, WebKitGTK 4.1) it connects via RFC 1928/1929 authenticated SOCKS5 (`Conn.socks`),
+looking no name up itself in either case.
 
 - **Upstream is the app's own way out:** `Net.connect`, `Net.createSocket`, `Net.inputStream`/`outputStream`, as the
   translator makes an app call them. So `Net.route` decides per connection, and the tap, record, replay, rules, conditions,
   offline and mapped hosts needed no code here. `DeviceProxy` was not used: it turns the inspector on for every host, and
   carries a server nobody could verify to the client.
-- **A byte pipe.** The first byte after the 200 tells TLS from plain http. A page's TLS ends here: the server is reached
+- **A byte pipe.** The first byte after the 200 (or SOCKS5 reply) tells TLS from plain http. A page's TLS ends here: the server is reached
   first, offered the page's ALPN list and verified (the JDK's roots and `--network-trust`, `NetEngine.upstreamTls`), then the
-  page is answered with a leaf and the protocol the server chose. h2 stays h2 while recording. If the server cannot be
+  page is answered with a leaf and the protocol the server chose. h2 stays h2 while recording, on both macOS and Linux. If the server cannot be
   verified the page gets no certificate at all. Where a recording or a rule answers in place of a server that is not there,
   the page gets a leaf, as the app does.
 - **The CA** (`DeviceCa.inMemory`) lives in memory for the run. Every leaf has the same key, `leafKey()`: the caller trusts a
   certificate for that key alone, so no trust setting of the Mac is touched. Leaves name no address to fetch anything from.
-- **Relayed untouched:** hosts for which the `untouched` function given to `start` says yes (WebKit accepts no certificate
+- **Relayed untouched:** on macOS (`!Conn.socks`), hosts for which the `untouched` function given to `start` says yes (WebKit accepts no certificate
   but the real one for HSTS-preloaded hosts, and only native code can ask it which those are), and a host whose page refused
   the leaf, from then on. A refusal is a TLS alert, or a page that hangs up in the handshake, comes back within 5 s and
   hangs up again (one page closed with all its connections is not, nor are two loads the app dropped, as each calls
-  `forgetFailures()`). The second kind is a guess, which `closeConnections()` ends. A host with a name the JDK's TLS does not
+  `forgetFailures()`). The second kind is a guess, which `closeConnections()` ends. On macOS a host with a name the JDK's TLS does not
   take, such as `my_app.example.com`, is relayed too: the JDK refuses a page's hello that names it and sends no such name to a
-  server. The log says once that such a host is not recorded. Never with `noNetwork` or on a `MITM` route, where something
-  here must answer: the page's load then fails.
-- **Read, once somebody asks** (`ask(Asker)`, for `shouldInterceptRequest`): from then on `net/PageReader` has each new connection, in place of the pipe.
+  server. The log says once that such a host is not recorded. Never with `noNetwork`, on a `MITM` route, or on a Linux SOCKS5
+  connection (`Conn.socks`), where WebKitGTK sets `WEBKIT_TLS_ERRORS_POLICY_IGNORE` and relies on `PageProxy` to verify every
+  upstream certificate: the page's load then fails with `Reason.TLS`.
+- **Read, once somebody asks** (`ask(Asker)`, for `shouldInterceptRequest`) or when Linux has an armed `WebView.postUrl` /
+  form-resubmission body (`hasPosts()`): from then on `net/PageReader` has each new connection, in place of the pipe (and open
+  SOCKS5 pipes are retired via `SOCKS_OPEN` so keep-alive connections hand off to `PageReader`).
   It offers the page HTTP/1.1 only, reads one request after the other, and asks the `Asker` about each before the server hears of it. An answer
   goes to the page in chunks, without the headers that are the connection's business (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`) and without `Set-Cookie`; null sends the request on, so the server is
   connected to only then. A kept server connection that turns out to be closed is tried anew for a request without a body that is not a POST. An answer of the server's that is
   cut short, in its headers too, is a reset for the page here too. 256 KB of headers at most.
   - The header `X-Apksim-View` says which view asks, is handed to the `Asker` and taken out before anything goes on.
+  - On Linux SOCKS5 connections, `X-Apksim-Post` carries `<proxy_password>:<form_id>` for `postUrl` and form resubmissions
+    (since WebKitGTK's `webkit_web_view_load_request` sends GET): `PageReader` always strips the header, validates the
+    128-bit proxy password and normalized origin, consumes the armed body once (`takePost`), and rewrites the request to `POST`;
+    `webview_ext_linux.c` also strips `X-Apksim-Post` on redirects and non-document requests, and `Mac.reset()` clears armed posts.
   - Where a redirect of the server's leads is not asked about, as on a device, once per redirect; nor is the second try WebKit makes by itself of a request that failed, unless the page itself had given it up (`Memory`).
     `anew(url)` says that the app itself wants that address again.
   - A connection from before is read from the next request on it (`Conn.over`), with a server connection of its own. Each direction sets `pageLast` before writing, as a reply can arrive before the write returns.
     On an HTTP/2 one the page is told to begin nothing more (`Frames`: a GOAWAY for the
     highest number there is, between two frames of the server's), so it opens another, and what is on its way there ends in peace.
-  - Not read, so not asked about: relayed hosts, https to a name the JDK's TLS does not take, and what a WebSocket says (`asks(host, tls)` tells).
+  - Not read, so not asked about: relayed hosts, https to a name the JDK's TLS does not take, and what a WebSocket says (`asks(host, tls)` tells; on Linux SOCKS5, `localhost` is also asked in `PageReader` because SOCKS5 proxies it directly instead of `PageHandled`, and `PageReader.answer` sends `Connection: close` for Linux `localhost` answers).
   - `noServer` (an app without the INTERNET permission) lets the app answer and connects to nothing.
 - **Fetched here** (`PageFetch`): what WebKit hands over instead of connecting (webview.md "An app's own pages at localhost"). One request and one connection each, HTTP/1.1, gzip undone, by the same
   routes, recordings, rules and conditions, with its failures in the same place; `close` from any thread ends both. It may go to loopback (`localhost` at 127.0.0.1, then ::1) and to this Mac's own addresses, which are never recorded or
   shaped. An https server there needs a certificate the JDK trusts (`--network-trust`). The Mac's keychain is not asked.
   A server may refuse an upload before it has all the bytes. After a failed write, a reply already on the way still counts.
   A redirect keeps the fragment for WebKit. Only the address without it matters to the proxy's memory.
-- **Where a page may go:** loopback addresses and this Mac's own are refused (WebKit goes to them without any proxy). A
-  name that a lookup finds there is not: the app may use it too.
+- **Where a page may go:** over HTTP CONNECT (`!Conn.socks`), loopback addresses and this Mac's own are refused (macOS WebKit goes to them without any proxy). A
+  name that a lookup finds there is not: the app may use it too. Over Linux SOCKS5 (`Conn.socks`), WebKit routes loopback and `localhost` through the proxy too; under `--no-network`, plain HTTP to loopback is routed through `PageReader` (so `X-Apksim-*` headers are stripped and `postUrl` works) while TLS to loopback is blocked before connecting.
   `*.localhost` is 127.0.0.1 without a lookup, always. With `noNetwork` only that, mapped hosts and a replayed recording are
   let through, and everything else is refused before any lookup. A recording still being filled (`--network-unmatched
   fetch:`) does not count, as the engine would look its hosts up.
@@ -294,3 +334,52 @@ Castle first it works.
   interposes `kevent`/`close` to record each descriptor's filters and adds them to the new socket. Not UDP: the JDK
   later uses IPv6-level options on a DatagramChannel (disconnect fails on an IPv4 socket), so Java UDP to
   127.0.0.1 stays refused. The rest of 127/8 cannot be allowed (the profile language takes only `localhost`).
+
+## Linux TUN VpnService
+
+`LinuxVpn` (`runtime/src/main/java/dev/apksim/LinuxVpn.java`) shadows `android.net.VpnService` (extending
+`ShadowVpnService`) and `android.net.VpnService$Builder` (only `establish()` and `verifyApp()`—which delegates to
+`PackageManager.getApplicationInfo` because Robolectric has no `"package"` binder in `ServiceManager`—reading the real
+framework Builder's `mConfig`, `mAddresses`, and `mRoutes` so framework checks such as rejecting host bits in `addRoute`
+stay intact) on
+Linux containers (`/.dockerenv` or `/run/.containerenv`) when `/dev/net/tun` is present (and neither
+`apksim.beamSandbox` nor `-Dapksim.vpn=false` is set). A network namespace alone can share the host's
+`/etc/resolv.conf`, so there is no override for running outside a container. `SimRunner.addLazyShadows` inlines the
+presence check so `LinuxVpn` stays unloaded for apps that never touch `VpnService`, and `LinuxVpn.available` additionally checks `CAP_NET_ADMIN` in
+`/proc/self/status` (`CapEff` bit 12) before modifying routes or opening TUN.
+
+- **TUN and protect syscalls:** uses JDK 22 FFM (`open`, `ioctl(TUNSETIFF)`, `setsockopt(SOL_SOCKET, SO_MARK)`,
+  `close`, `getuid`) with no extra `.so`. `establish()` wraps the kernel fd with `ParcelFileDescriptor.adoptFd(fd)` so `detachFd()` hands
+  ownership cleanly to native VPN engines (e.g. Go/gomobile/WireGuard) and `getFileDescriptor()` works with blocking
+  Java packet loops (`setBlocking(true)`). With Android's default `setBlocking(false)` (`O_NONBLOCK`), OpenJDK's
+  `FileInputStream.read()` throws `IOException: Resource temporarily unavailable` (`EAGAIN`) when idle instead of
+  returning `0` as Android's `IoBridge` does. `protect(Socket)` and `protect(DatagramSocket)` resolve descriptors across
+  plain sockets, `SocketChannel`, `DatagramSocket` delegates (`DatagramSocketAdaptor` / `NetMulticastSocket`), and
+  `DatagramChannel`. For layered TLS the JDK's `self` and Conscrypt's `socket` lead to the real socket. Calling
+  `Socket.getImpl()` on the wrapper can allocate an unrelated fd. The launcher opens `sun.security.ssl` in Linux
+  containers with TUN, and unknown TLS wrappers fail protection. Dynamic address changes follow `VpnService.check`
+  (loopback and prefix checks). Only the Builder adds a wildcard check.
+- **Conflict refusal and policy routing (`ip -batch -` via `iproute2`):** after tearing down any prior tunnel of
+  its own, `openAndConfigureTun` inspects `/sys/class/net/*/tun_flags`, `ip -4/-6 rule show` (prefs `100`, `105`, `110`,
+  `120`, `200`), and `ip -4/-6 route show table 200`; if any foreign tunnel, rule, or route already exists, it refuses
+  without touching the namespace (do not combine with `--network host`). Otherwise it brings up `tun%d` with MTU and
+  addresses, installs masked network routes in table `200` (`throw` for `excludeRoute`), and adds rules at prefs `100`
+  (`fwmark 0x20000 lookup main` for protected sockets), optionally `105` (`uidrange <uid>-<uid> lookup main` when the
+  app excludes its own package via `addDisallowedApplication` or an allowlist omitting itself), `110` (`127.0.0.0/8` /
+  `::1/128` to `main`), `120` (`lookup main suppress_prefixlength 0` so container bridge subnets such as Docker's `eth0`
+  and control ports stay reachable), and `200` (`lookup 200`). If the best-effort IPv6 batch fails partway, any partial
+  IPv6 rules, table `200` routes, and IPv6 addresses on `tun%d` are rolled back. Only cleanup uses `-force` to
+  continue past missing entries. The namespace's `rp_filter` settings stay untouched, including on rollback.
+- **DNS and cleanup:** `HostNetworks.ensureInstalled()` runs before `/etc/resolv.conf` is updated with the Builder's DNS
+  servers so `ConnectivityManager` / `NetworkCallback` observers keep the container's original upstream DNS.
+  `VpnService.onDestroy()` (calling `super.onDestroy()` to keep `ShadowService` cleanup), `Standby.onHalt` (covering
+  `quit`, warm client hangup and relaunch, which bypass JVM shutdown hooks), `SimTestEnvironment.resetState`
+  between tests when `LinuxVpn` is loaded, and a JVM shutdown hook
+  (`apksim-vpn-cleanup`, for `SIGTERM`) remove owned rules, flush table `200`, delete the TUN link, and restore
+  `/etc/resolv.conf`.
+- Checked by `scripts/check-linux-vpn.sh` (unit checks in `run-quick-checks.py`) and `scripts/vpn-live-check.sh`
+  (run in `scripts/ci-smoke.sh` `device` lane with `--cap-add=NET_ADMIN --device /dev/net/tun` using
+  `testapks/vpn-fixture/vpn-fixture.apk`: ToyVpn packet loop, relay socket mark checked with `ss` before the
+  echo reply, foreign-conflict refusal, cleanup on `kill-restore`, `quit` and warm client disconnect, re-establishment,
+  `addDisallowedApplication(ownPackage)` `uidrange` rule, and non-blocking `FileInputStream` behavior).
+  Not done: per-app UID split tunneling for other packages, macOS `utun` support.

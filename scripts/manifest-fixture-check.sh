@@ -3,9 +3,9 @@
 # in a running instance: <meta-data> on the application (issue 896), components in other processes, a provider with two
 # authorities, an AppComponentFactory that injects every constructor and an activity it makes again on recreate(), an
 # <activity-alias>, launchers of different priority. The app logs each fact, recreates itself and finishes; the facts are
-# compared with testapks/manifest-fixture/expected.txt, what a device gives. Twice: as it is, and with the process the
-# application itself names. Then the same facts in a test run (--instrument manifest-fixture-test.apk), and once
-# more with a provider that cannot be made twice. Needs scripts/build.sh (no Android SDK: the APKs are committed).
+# compared with testapks/manifest-fixture/expected.txt, what a device gives. Three times: as it is, with the process the
+# application itself names, and without its back flag (targetSdk 36's default). Then the same facts in a test run
+# (--instrument manifest-fixture-test.apk), and once more with a provider that cannot be made twice. Needs scripts/build.sh (no Android SDK: the APKs are committed).
 #   scripts/manifest-fixture-check.sh                                                      the Mac (a built checkout)
 #   APKSIM="docker run ... -v DIR:/work IMAGE" OUTDIR=DIR scripts/manifest-fixture-check.sh  the Linux image
 set -euo pipefail
@@ -15,13 +15,13 @@ OUT="${OUTDIR:-$(mktemp -d)}"
 [[ -n "${OUTDIR:-}" ]] || trap 'rm -rf "$OUT"' EXIT
 mkdir -p "$OUT"
 fail=0
-check() {  # NAME PROCESS
-  local code=0 log="$OUT/$1.log"
+check() {  # NAME PROCESS [EXPECT_SED [GOT_SED]]: what changes in expected.txt for this variant, and what to leave out of the app's facts (ERE)
+  local code=0 log="$OUT/$1.log" expect="${3:-s/^//}" got="${4:-s/^//}"
   cp "$SRC/$1.apk" "$OUT/"
   if [[ -n "${APKSIM:-}" ]]; then APKSIM_LOGCAT=1 $APKSIM --timeout 60 "$1.apk" > "$log" 2>&1 || code=$?
   else APKSIM_LOGCAT=1 "$ROOT/apksim" --headless --fresh --timeout 60 "$OUT/$1.apk" > "$log" 2>&1 || code=$?; fi
-  if ! diff <(grep -v '^#' "$SRC/expected.txt" | sed "s/{process}/$2/g" | sort) \
-      <(sed -n 's/^I\/manifestfixture: //p' "$log" | sort) > "$OUT/$1.diff"; then
+  if ! diff <(grep -v '^#' "$SRC/expected.txt" | sed "s/{process}/$2/g" | sed -E "$expect" | sort) \
+      <(sed -n 's/^I\/manifestfixture: //p' "$log" | sed -E "$got" | sort) > "$OUT/$1.diff"; then
     echo "FAIL $1 (exit $code): < what a device gives, > what the app saw:"; grep '^[<>]' "$OUT/$1.diff"
     grep -m 3 -A 12 "FATAL EXCEPTION" "$log" || true
     fail=1
@@ -33,6 +33,12 @@ check() {  # NAME PROCESS
 }
 check manifest-fixture dev.apksim.manifestfixture
 check manifest-fixture-process dev.apksim.manifestfixture:app
+# Without the application's flag, targetSdk 36 turns it on (the application's own fact). The activities without a flag of
+# their own (LowLauncher, OtherActivity) are left out: whether a device gives them the application's value is not
+# settled (ParsedActivityUtils; apksim gives false). Main, Alias and ResourceBack say their own, as above.
+check manifest-fixture-default-back dev.apksim.manifestfixture \
+  's/^backInvoked\.application=false$/backInvoked.application=true/;/^backInvoked\.(LowLauncher|OtherActivity)=/d' \
+  '/^backInvoked\.(LowLauncher|OtherActivity)=/d'
 code=0 log="$OUT/manifest-fixture-test.log"
 cp "$SRC/manifest-fixture-test.apk" "$OUT/"
 if [[ -n "${APKSIM:-}" ]]; then $APKSIM --instrument manifest-fixture-test.apk manifest-fixture.apk > "$log" 2>&1 || code=$?

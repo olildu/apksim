@@ -78,8 +78,12 @@ same names, with each phone's punch-hole camera reported to the app as its displ
 - **Tiles** (from a source checkout, after `scripts/build-tile-host.sh`): `tile list` names the app's tiles and `tile show COMPONENT` draws one as a watch does. Taps, screenshots and `nodes` work on it, and an activity it opens goes above it. `tile` says whether it is shown or why not, `tile refresh` asks for it again, `tile remove` takes it away as the user can. Start with `--no-activity` to run the tile alone.
 - **Watch face and apps:** with `--launcher`, `home`, Back on the last screen and the crown's button lead to a watch face and a list of
     the app's launcher activities, which can be tapped, scrolled and read as any screen. `key STEM_PRIMARY` then goes to the
-    system rather than the app. `launcher` says what is in front (`app`, `face`, `apps`) and `launcher face|apps` goes there.
-    The face shows the time only: there are no notifications or tiles on it yet.
+    system rather than the app. `launcher` says what is in front (`app`, `face`, `apps`, `tiles`) and `launcher face|apps|tiles` goes there.
+    A swipe to the left on the face leads to the app's tiles, where a source checkout has built what draws them (`scripts/build-tile-host.sh`).
+    The face shows the time only: there are no notifications on it yet.
+- **Complications:** `complication list` names the app's data sources and the types each has. `complication show COMPONENT [TYPE]`
+    asks one for its data as a watch face does, and `complication` prints it: `text="7:30" title="Alarm" tap`. `complication tap`
+    does what a tap on it does, `complication refresh` asks again, and so does the app's own request for an update. There is no watch face to draw it on yet. Start with `--no-activity` to test it alone.
 - **Shape:** On round watches, `shot watch.png` and first-frame `--shot watch.png` save a PNG with transparent
     corners, using the same circle as `serve`. Use `shot --raw watch.png` to keep the full rectangular frame
     for existing screenshot baselines (`snapshot.py --raw`, or `"raw": true` in its spec, does so for
@@ -96,6 +100,7 @@ If you pinned a release with `apksim use`, that release must include the scanner
 ```bash
 apksim compat app.apk
 apksim compat --json app.apk
+apksim compat --check app.apk   # exit 3 when there is a likely blocker
 ```
 
 The report lists the package, SDK levels, available native ABIs and the host ABI inferred from Python.
@@ -119,6 +124,13 @@ Read each finding as a prediction for the path that uses that feature.
   writable data shares a 16 KB page with code, rebuild for 16 KB pages. The experimental
   `--move-shared-data` option may help. Linux does not enforce this Mac restriction.
 
+For a program that decides where an app runs, JSON has a `verdict`, the worst status found (`supported`, `partial` or
+`likely blocker`), and each likely blocker has `fallbacks`, what to try, in order: `matching-abi-build`, `arm64-host` or
+`x86_64-linux-host` (the APK has libraries for that computer), `complete-splits`, `other-build`, `16kb-build`,
+`move-shared-data`, `linux-host`, `install-gles` and `newer-android`. New codes and fields can be added; `schema` (now 1)
+is raised when one changes meaning. The verdict is a prediction from the file, not a run: an app that treats the
+library in question as optional can still run, and one with no blocker can still fail.
+
 JSON includes `findings` with `status`, `check` and `message`, the exact framework method signatures in
 `frameworkDefaults` and a `libraries` row for each matching native library. Check `aligned16k` and
 `sharedCodeData16k` separately. The loader can accept a 4 KB library when only read-only data will share
@@ -128,8 +140,8 @@ and the loader's system library list. `missingImports` lists unresolved strong i
 
 The scanner reads manifest declarations and DEX references, including unused dependencies. It can miss
 renamed classes, reflection, dynamically loaded code and imports resolved at run time. It assumes the APK's
-matching libraries are loaded together. A successful scan exits 0 even with likely blockers. Invalid input
-or usage exits 2. The separate `compat` control command reports compatibility gates hit by a running app.
+matching libraries are loaded together. A successful scan exits 0 even with likely blockers, unless
+you pass `--check`, which makes them exit 3. Invalid input or usage exits 2. The separate `compat` control command reports compatibility gates hit by a running app.
 
 ## Launch options
 
@@ -164,6 +176,7 @@ Finder (opt-in). Details: [saved options](https://github.com/aglose/apksim/blob/
 | `--activity PKG/.Act\|.Act\|CLASS` | Start this activity instead of the manifest's first launcher one, as `am start -n` would |
 | `--no-activity` | Start the app's process with no activity: what an app of services alone runs as |
 | `--launcher` | On a watch, leaving the app shows a watch face and the list of its apps (no effect on other devices) |
+| `--processes one\|declared` | `declared` runs the app's `android:process` services, receivers and providers in processes of their own ([limits](limitations.md#processes-of-their-own)); `one`, the default, runs them in the app's |
 | `--peer OTHER.apk` | Another app on this app's device, in its PackageManager from its first line (repeatable) |
 | `--engine apksim\|droidsim` | `droidsim` runs the app in the simulator of Google's Android CLI, which you install yourself, with the options and control commands it has an equivalent for ([Google's droidsim as the engine](droidsim-engine.md)) |
 | `--no-relaunch-on-exit` | An app that restarts its own process ends the instance instead of being launched again ([App restarts](restart.md)) |
@@ -247,16 +260,50 @@ at all. The app runs and renders the same in each; click the Dock icon to bring 
 
 | Option | Effect |
 |---|---|
-| `--permissions ask\|grant\|deny` | Runtime permission prompts; `grant` is like `adb install -g`, in test runs too (`instrument.py --grant-permissions`) |
+| `--permissions ask\|screen\|grant\|deny` | Runtime permission prompts; `grant` is like `adb install -g`, in test runs too (`instrument.py --grant-permissions`) |
 | `--biometrics enrolled\|auto` | Start with a fingerprint enrolled, and so with a secure screen lock (`auto` also answers every `BiometricPrompt` with a match, for headless walks and tests) |
 | `--soft-keyboard` | Draw a soft keyboard for text fields, with real IME insets |
 | `--status-bar on\|off`, `--nav-bar gesture\|buttons\|off` | Whether the device has a status bar and a navigation bar, gestures (a 24 dp bar with a handle) or three buttons (a 48 dp bar with Back, Home and Recents, which take the touches on it) (default: phone, foldable and tablet have both, with gestures; desktop and TV neither). A bar that is off is not drawn and gives the app no inset |
 | `--fresh` | Erase the app's data first, with the data slot's `/sdcard` and Settings values: a new device with the app just installed |
+| `--data-slots NAME` | Use the first free slot in a separate group (`NAME-0`, `NAME-1`, …). Use 1 to 16 lowercase ASCII letters or digits, starting with a letter. The name `instance` is reserved. |
 | `--setting NS:KEY=VALUE` | A `Settings.Global`, `Secure` or `System` value (`global:my_flag=1`) set before `Application.onCreate`, as `adb shell settings put` before a first launch would. Repeatable |
 | `--sdcard-file PATH=VALUE` | A file written to `/sdcard/PATH` in the data slot before the app starts. Repeatable |
 | `--data-file PATH=VALUE` | A file written into the app's own data folder (`files/`, `cache/`, `shared_prefs/`, `databases/`) before the app starts. Repeatable |
 | `--broadcast 'ACTION;es:K=V;ez:K=true'` | One broadcast to the app's own package, after `Application.onCreate` and before the first activity. Repeatable |
 | `--sysfs /sys/PATH=VALUE` | A hardware state file under `/sys` that the app reads itself (a camera privacy cover's state, say) answers with `VALUE`; the `sysfs` command changes it while the app runs. Repeatable |
+
+### Permission walkthroughs
+
+Use `apksim --permissions screen app.apk` to show runtime requests inside the simulated
+screen. This works headless too. `nodes` and screenshots include the dialog. Tap **Allow** or **Don’t allow**, press
+Back to deny, or send `permission allow` or `permission deny`. One answer covers the request. The default `ask` keeps
+the Mac sheet and waits for a control command when headless.
+
+Two Settings requests have their own pages when the APK asks for overlay access or declares an accessibility service.
+Open them from the app, with any runtime permission policy.
+
+- **Display over other apps** (`ACTION_MANAGE_OVERLAY_PERMISSION`) lists the running app if it declares
+  `SYSTEM_ALERT_WINDOW`. Tap its name, then **Allow display over other apps**. The app can check `Settings.canDrawOverlays`.
+- **Accessibility** (`ACTION_ACCESSIBILITY_SETTINGS`) lists the APK’s accessibility services under **Downloaded apps**.
+  Choose one, tap **Use** and confirm or decline. The app can read the enabled services from `AccessibilityManager`
+  and `Settings.Secure`.
+
+Back goes to the list, then back to the app. Choices stay in the data slot until changed or cleared with `--fresh`.
+An activity that declares picture-in-picture support and calls `enterPictureInPictureMode` can keep a live guide
+over these pages. Call it when opening Settings or in `onUserLeaveHint`. The guide stays in the bottom right and returns
+to full size on leaving Settings. With `--processes declared`, secondary processes read these settings at
+startup. An already running secondary process keeps its earlier values.
+
+These pages simulate permission checks in a running instance. They don’t start an accessibility service, enforce
+overlay window access, draw across APKs, or provide general Android Settings or picture-in-picture controls.
+`--instrument` keeps its existing permission and intent handling.
+
+### Data slots, files and broadcasts
+
+**If you used `--data-slots instance`**, choose a new name for future runs. Older versions could share
+`instance-1` and higher slots with ordinary launches of the same app. The old folders stay in place, including
+`instance-0` and each slot's `.device` folder. A new name starts a separate group. Back up any data you need
+before running concurrent ordinary launches with `--fresh`.
 
 **`--sdcard-file`** is for apps that read a config file once in `Application.onCreate`. It replaces any file the
 slot had. `VALUE` is `text:TEXT` or base64, never a host file, with at most 64 KB a file and 72 KB in all. It is
@@ -265,7 +312,10 @@ allowed in `serve` catalog lines and URL adds, and in beam.
 **MediaStore** lists what is in `/sdcard`, outside `Android/`: what the app saved or wrote itself, and files put there
 with `--sdcard-file` or `adb push`. Those count as another app's, as on a device: the app sees the images, videos and
 sounds among them once it holds `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO` or `READ_MEDIA_AUDIO` (`READ_EXTERNAL_STORAGE`
-below a target SDK of 33), and other files only with all-files access.
+below a target SDK of 33), and other files only with all-files access. Both `external` and `external_primary`
+refer to this storage. The `internal` volume is empty. Queries, inserts and MIME type lookups accept a trailing
+slash on a collection URI. For updates and deletes, use the collection URI as returned by MediaStore.
+An extra slash with no item ID or an invalid ID causes the operation to fail.
 
 **`--data-file`** is for apps that read their startup configuration from their own data, such as a debug build that
 picks its backend from a `SharedPreferences` file in `Application.onCreate`:
@@ -406,8 +456,9 @@ has checkpoints to start a replay from, and is saved as one shareable `.apkrec` 
 Replay, or by itself when the app crashes ([the flight recorder guide](flight-recorder.md)).
 
 `scripts/replay-adb.py FILE.apkrec -s SERIAL --yes` plays a recording on a device over adb, to tell an app bug
-from a simulator one. It replaces the app's data, `/sdcard` files and Settings values on that device, hence `--yes`,
-and backs the app's current data up first. Look at the plan with `--dry-run` before.
+from a simulator one. Preview the plan with `--dry-run` and use a disposable device for live replay.
+By default the script backs up the app's own data before replacing it. It can also overwrite shared files
+under `/sdcard` and change or delete Settings values. Neither is backed up or restored afterward.
 
 ### Testing
 
@@ -418,7 +469,7 @@ and backs the app's current data up first. Look at the plan with `--dry-run` bef
 | `-e KEY VALUE` | An instrumentation argument (`class`, `package`, or any your tests read) |
 | `--realtime-clock` | In test runs, the clock follows real time instead of skipping idle time. Needed for an app that asks for frames without end from its start, such as one with a frame-rate monitor |
 | `--precise-waits on\|off\|auto` | With `--realtime-clock`, spin the last part of short waits where the OS wakes sleeps late (VM CI runners); `auto` probes and does nothing on a desktop Mac |
-| `--uia engine\|classic` | In test runs, UiAutomator's idle waits, gesture time and accessibility events decided in-process (`engine`, experimental: docs/uiautomator-engine.md); `classic` is the default |
+| `--uia adaptive\|engine\|classic` | In test runs, `engine` handles UiAutomator waits and gestures in-process. `adaptive` also learns shorter waits for repeated queries. Both are experimental. `classic` is the default. See docs/uiautomator-engine.md |
 | `--start-activities` | In test runs, an activity the app starts comes up, as on a device, instead of only being recorded |
 | `--test-outputs DIR` | In test runs, the Test Storage service's files (what a report library such as Allure writes) go under DIR, laid out as a device's `/sdcard/googletest` |
 | `--mock-maker auto\|keep\|subclass\|inline\|NAME` | Mockito's mock maker for the tests; `auto` is the default |

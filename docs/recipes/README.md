@@ -21,7 +21,7 @@ Point your agent directly at the framework and platform recipes that match your 
 > on our APK, verify the tests pass with the same outcomes as before, and leave a reproducible CI job
 > with JUnit XML and failure artifacts.
 
-Replace `main` with a release tag (for example `v0.106.0`) to pin the instructions to a specific release.
+Replace `main` with a release tag (for example `v0.108.0`) to pin the instructions to a specific release.
 
 ## Pick your recipes
 
@@ -50,7 +50,7 @@ See also: [CI quick start](../ci-quickstart.md) · [standalone `apksim-ci` skill
 1. **Pin a published release version.** Choose a [release](https://github.com/aglose/apksim/releases)
    `>= 0.105.0` (includes Flutter release support, `apksim compat`, `apksim maestro`, `instrument.py --workers`
    and `--suites`, and `throughput.py`). Set `APKSIM_VERSION` to the version **without** the leading `v`
-   (for example `0.106.0`). Never use `:latest` in CI: a new release can change bytecode translation or output.
+   (for example `0.108.0`). Never use `:latest` in CI: a new release can change bytecode translation or output.
 2. **Match APK native libraries to the runner CPU.**
    - `x86_64` Linux runners need `lib/x86_64/*.so` in the APK.
    - `arm64` Linux runners and Apple Silicon Macs need `lib/arm64-v8a/*.so` (16 KB page-aligned on macOS;
@@ -68,15 +68,18 @@ See also: [CI quick start](../ci-quickstart.md) · [standalone `apksim-ci` skill
    - Flutter / native OpenGL ES: the Linux image ships Mesa out of the box; Apple Silicon Macs without the
      Android SDK emulator need `apksim gles install --accept-licence` once per runner (after reading ANGLE's
      and the Android SDK's licences).
-   - WebView: works on Apple Silicon Macs (WebKit); stays blank on Linux. Keep WebView-dependent tests on a
-     Mac runner or an emulator.
+   - WebView: works on Apple Silicon Macs (WKWebView) and in the Linux image (WebKitGTK); stays blank only in
+     `apksim beam` or a Linux image built with `--build-arg ENABLE_WEBVIEW=0`.
    - Golden screenshots (`snapshot.py`): record and compare goldens in the **same Linux Docker image and CPU
      architecture** used in CI.
 6. **Cache only timings (and Mac startup cache for `--isolate`).**
    - Persist `timings/` (`APKSIM_TIMINGS=/work/timings` in Docker) keyed by runner OS, arch, and `APKSIM_VERSION`.
    - On macOS runners using `--isolate`, optionally cache the four startup-cache files under
      `~/Library/Application Support/apksim/` (`app.aot`, `app.aot.root`, `app.aot.release`, `cache/framework`).
-   - **Never** cache app data (`cache/data`) or the full state folder between jobs.
+   - **Never** cache app data (`cache/data`) or the full state folder between jobs. (Opt-in `--uia adaptive`
+     stores bounded 512-byte confidence files per test in the APK cache keyed by app/test APK content hash,
+     test name, qualifiers, and clock mode; ephemeral containers start cold and learn within each test, while
+     persistent runners reuse profiles across identical APKs and new builds never inherit stale profiles.)
 7. **Always propagate exit codes and upload artifacts on failure.** Keep the exit code of `apksim`,
    `instrument.py`, `journey.py`, `snapshot.py`, or `apksim maestro`. Upload JUnit XML, screenshots, and
    `--bundles` even when the test step fails, and keep failure bundles private (use `-- --bundles-redact REGEX`
@@ -117,6 +120,12 @@ To get the highest CI UI test throughput per runner dollar:
      containers** (or CI matrix shards), naming the flow files or flow folders explicitly so `config.yaml` and
      subflows are not run standalone.
    - **`snapshot.py`:** pass `-j N` matched to available cores (the default caps at 4).
+7. **Benchmark `-- --uia adaptive` for UiAutomator and polling-heavy suites (releases after `0.108.0`).**
+   `--uia classic` stays the default, but UiAutomator suites — especially with `--realtime-clock` or
+   continuously animating screens — can cut idle and polling waits with `-- --uia adaptive` (and optionally
+   `--jvm -Dapksim.uia.pollMethod=pkg.Class#method` for a dedicated deadline-based polling helper). Always
+   verify with `throughput.py --arm ...` and `--compare-xml` first; see
+   [compose.md](compose.md#adaptive-uiautomator-waits).
 
 ## Quick CLI reference
 
@@ -128,6 +137,7 @@ To get the highest CI UI test throughput per runner dollar:
 | Instrumented tests (workers) | `docker run --rm --init -v "$PWD:/work" -e APKSIM_TIMINGS=/work/timings --entrypoint instrument.py "$image" app.apk test.apk --workers auto --xml results/junit.xml --bundles results/bundles` | `APKSIM_TIMINGS="$PWD/timings" python3 "$scripts/instrument.py" app.apk test.apk --workers auto --xml results/junit.xml --bundles results/bundles` |
 | Multi-suite manifest | `docker run --rm --init -v "$PWD:/work" -e APKSIM_TIMINGS=/work/timings --entrypoint instrument.py "$image" --suites suites.txt --xml results/all.xml --bundles results/bundles` | `APKSIM_TIMINGS="$PWD/timings" python3 "$scripts/instrument.py" --suites suites.txt --xml results/all.xml --bundles results/bundles` |
 | Benchmark worker counts | `docker run --rm --init -v "$PWD:/work" --entrypoint throughput.py "$image" app.apk test.apk --arms 'one workers-4 workers-auto' --rounds 3 --json results/times.json --markdown results/times.md --logs results/rounds` | `python3 "$scripts/throughput.py" app.apk test.apk --arms 'one workers-4 workers-auto' --rounds 3 --json results/times.json --markdown results/times.md --logs results/rounds` |
+| Compare UiAutomator modes | `for i in 1 2 3; do docker run --rm --init -v "$PWD:/work" --entrypoint throughput.py "$image" app.apk test.apk --arm 'classic=--workers auto -- --uia classic' --arm 'engine=--workers auto -- --uia engine' --arm 'adaptive=--workers auto -- --uia adaptive' --rounds 1 --json "results/uia-r$i.json" --logs "results/uia-rounds-$i"; done && docker run --rm -v "$PWD:/work" --entrypoint throughput.py "$image" --table results/uia-r1.json results/uia-r2.json results/uia-r3.json --markdown results/uia.md` | `python3 "$scripts/throughput.py" app.apk test.apk --arm 'classic=--workers auto -- --uia classic' --arm 'engine=--workers auto -- --uia engine' --arm 'adaptive=--workers auto -- --uia adaptive' --rounds 3 --json results/uia.json --markdown results/uia.md --logs results/uia-rounds` |
 | Verify XML equivalence | `docker run --rm -v "$PWD:/work" --entrypoint throughput.py "$image" --compare-xml results/ref.xml results/fresh.xml results/repeat1.xml results/repeat2.xml results/junit.xml` | `python3 "$scripts/throughput.py" --compare-xml results/ref.xml results/fresh.xml results/repeat1.xml results/repeat2.xml results/junit.xml` |
 | Scripted UI journey | `docker run --rm --init -v "$PWD:/work" --entrypoint journey.py "$image" flow.json --start launch --apk app.apk --xml results/journey.xml --timeout 15 -- --permissions grant` | Linux image / source checkout only (`journey.py` is not in the Mac release; use `apksim maestro` or `drive.py` on Mac) |
 | Golden screenshots | `docker run --rm --init -v "$PWD:/work" --entrypoint snapshot.py "$image" spec.json --apk app.apk --out results/snapshots` | `python3 "$scripts/snapshot.py" spec.json --apk app.apk --out results/snapshots` |

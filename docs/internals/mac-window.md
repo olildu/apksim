@@ -69,7 +69,7 @@ Text Cmd+Shift+=/-/0, Language and Region..., Location > None/Custom/City Run/Bi
 Enrolled/Matching Cmd+Opt+M/Non-matching Cmd+Opt+N, Network > Online/Offline/3G/Lossy/Wi-Fi/Mobile Data, Camera > Off/Test Pattern/Image
 File... (`--camera fake`), Open URL... Cmd+Shift+O), Window (Actual Size Cmd+1, Fit Screen
 Cmd+3, Zoom In/Out Cmd+=/-, Minimize Cmd+M, Float on Top Cmd+Opt+T; the app menu has Hide Cmd+H), Debug (Slow Animations Cmd+T, Simulate Memory Warning Cmd+Shift+M, Show Layout Bounds,
-Accessibility Audit), and Device > Status Bar / Navigation Bar (see `bars`). Permission requests
+Show Taps (`debug taps`), Accessibility Audit), and Device > Status Bar / Navigation Bar (see `bars`). Permission requests
 and biometric prompts show as sheets on the window; notifications as a banner (click opens it).
 Saves go to `work/screenshots` (the sandbox keeps the app out of ~/Desktop). Option-drag pinches around the screen
 centre, Option-Shift-drag pans with two fingers, trackpad pinch/rotate map to two fingers. The status bar (clock,
@@ -97,7 +97,13 @@ copy, which test runs alone did not). The test app's `apksim://signin` (`SignInA
 `SignInRedirectActivity`) does it as Auth0 and AppAuth do: "signin: code=abc (instances 1, new intents 1)". Not checked:
 a session finished by hand against a real provider (it starts; the consent dialog needs a person), and the session
 inside the beam sandbox. The keyboard sends Control shortcuts, Shift selection,
-Option+arrow (as Ctrl+arrow: by word), Home/End/Page/Forward Delete as Android key events. Launch options:
+Option+arrow (as Ctrl+arrow: by word), Home/End/Page/Forward Delete as Android key events.
+The drawn keyboard spans the display. Its keys stop above the navigation bar, with a dark background under it
+(`buildKeyboard`, `keyboardHit`, issue 1269). A change of the bar's height lays out the keys again. The gesture
+handle and buttons are light over the keyboard and go back to the app's choice on dismissal. Clicks reach the
+navigation buttons. A click on the handle stays with the keyboard so it cannot reach the app behind it.
+
+Launch options:
 `--no-activity` (`AppInfo.noActivity`: no start activity, and none asked for; `Host.run` starts none and does not end
 the instance for an empty stack, where an app whose last activity finished gets `Exits.LINGER_MS`; not in a test run;
 an APK with no launcher or home activity names it in its error) and `--peer OTHER.apk` (repeatable,
@@ -110,7 +116,7 @@ entry, or a screen deep inside; a simple name such as `SecondActivity` works whe
 filter it gets MAIN and that filter's LAUNCHER or HOME category, else the component alone; an alias stays the intent's
 component and its targetActivity is made (the test app's `.SecondAlias`). `restart` starts it again
 and `process-death` rebuilds it; one the manifest lacks stops the launch with exit 2 and the list; not in test runs.
-With no LAUNCHER activity the first MAIN/HOME one starts), `--appearance dark`, `--locale de-DE` (in effect before the app's `Application.onCreate`, so its strings load in that locale), `--timezone America/New_York`, `--clock 2026-01-01T09:41:00Z`, `--font-scale 1.3`, `--permissions ask|grant|deny` (grant = `adb install -g`),
+With no LAUNCHER activity the first MAIN/HOME one starts), `--appearance dark`, `--locale de-DE` (in effect before the app's `Application.onCreate`, so its strings load in that locale), `--timezone America/New_York`, `--clock 2026-01-01T09:41:00Z`, `--font-scale 1.3`, `--permissions ask|screen|grant|deny` (grant = `adb install -g`),
 `--biometrics enrolled`, `--bluetooth on|off`, `--sensor NAME=VALUE`, `--status-bar on|off`, `--nav-bar gesture|buttons|off` (`buttons`: three-button navigation, a 48 dp bar with Back, Home and Recents drawn in the window, which take its touches: Back and Home act, Recents does nothing in a single app; `SystemBars.buttonTouch`), `--snapshot` (screenshot tests: cold launch), `--window canvas|front|nofocus|background|minimized|hidden` (default for every launch:
 `APKSIM_WINDOW`; typed with `--instrument`, a viewer of the test run: instrumentation-tests.md "Watching a test run"), `--float-on-top` (every launch: `APKSIM_FLOAT_ON_TOP=1`; `floatOnTop`/`applyFloat` in `simwindow.m`,
 issue 701: the window at NSFloatingWindowLevel, on every Space, with FullScreenAuxiliary and CanJoinAllApplications, in
@@ -198,7 +204,7 @@ with a button, four fields and a list that scrolls, which says what it was given
 is a link there (`&hidden`: the view is not shown; `&throws`: the app throws when asked about it; `webview-check.py`).
 `apksim://timer` opens `TimerActivity`: a 60 s CountDownTimer, SystemClock's drift from the wall clock, counts of
 onUserInteraction, touches and keys, a "Sleep worker" (SystemClock.sleep on a thread) and "Sleep on main" (an uptime
-deadline waited for with SystemClock.sleep); `scripts/timer-check.py
+deadline waited for with SystemClock.sleep) and "Looper timers" (a HandlerThread's 5 ms timer); `scripts/timer-check.py
 PORT [--adb SERIAL]` drives it (~70 s).
 `apksim://timezone` opens `TimeZoneActivity`: each zone source (JDK, android.icu, `user.timezone`, Joda-Time 2.10's
 default) on a line, and ACTION_TIMEZONE_CHANGED heard as joda-time-android hears it ("tz changes: 1 to Asia/Tokyo";
@@ -231,7 +237,7 @@ failure bundles' nodes.txt see the rows too, and a crawl's screen hashes change 
 View animations (issue 475): in running instances `SimRunner.realViewAnimations` turns on Robolectric's `ShadowView.setUseRealViewAnimations`, so the framework steps an `Animation` at each frame's drawing time, as on a device. Robolectric's `AnimationRunner` stepped by the Choreographer's frame delay, which Host sets to 1 ms, so a 300 ms AndroidX Fragment transition kept `settle` busy for ~3-7 s after its screen was done (and `apksim mcp` waited ~2.6 s per fragment change). Test runs keep Robolectric's runner (`ShadowView.getAnimations()`); `-Dapksim.realViewAnimations=false` is the old behaviour. The test app's `apksim://view-animations` (`ViewAnimationsActivity`: "Replace" an animated fragment, "Fade" a 300 ms AlphaAnimation: "fade: ended after N ms") As on a device, an animation ends only when its view is drawn: one on a hidden, stopped or detached view waits (Robolectric's runner ended it after N frames regardless). It is checked in `ci-smoke.sh`: Replace settles in under 2 s (2.9 s before, 0.65 s after).
 `apksim://drawer` opens `DrawerActivity`: a `DrawerLayout` with three items that count clicks, settling through
 ViewDragHelper's Scroller (`DrawerSettleTest`, opt-in, see `--realtime-clock`).
-`apksim://inspect[?cells=N][&spin=1][&tick=1][&depth=N]` opens `InspectActivity`, the `ui` inspection's screen (docs/ui-inspection.md): an `AndroidView` inflating `inspect_header.xml`, which includes `inspect_included.xml` and the `<merge>` of `inspect_merged.xml` (XML provenance); a "Count N" text with the test tag `inspect_count` that recomposes on a tap (names, counts); a grid of N cells of four layout nodes each (250 by default: about 1,050 nodes); `spin=1` a box turned in a `graphicsLayer` every frame (frames without recomposition), `tick=1` a text that recomposes every frame, `depth=N` a text inside N nested boxes. `scripts/ui-inspect-check.py`.
+`apksim://inspect[?cells=N][&spin=1][&tick=1][&depth=N][&dynamicSpinner=1]` opens `InspectActivity`, the `ui` inspection's screen (docs/ui-inspection.md): an `AndroidView` inflating `inspect_header.xml`, which includes `inspect_included.xml` and the `<merge>` of `inspect_merged.xml` (XML provenance), plus programmatic views with non-resource ids (`View.generateViewId()`, `0x000005b4`, and with `dynamicSpinner=1` an indeterminate `ProgressBar` with id `0x000005b5`, checking that resource-name lookups skip non-resource ids without `Invalid ID` stderr output); a "Count N" text with the test tag `inspect_count` that recomposes on a tap (names, counts); a grid of N cells of four layout nodes each (250 by default: about 1,050 nodes); `spin=1` a box turned in a `graphicsLayer` every frame (frames without recomposition), `tick=1` a text that recomposes every frame, `depth=N` a text inside N nested boxes. `scripts/ui-inspect-check.py`.
 `apksim://own-nodes` opens `OwnNodesActivity`: a chart whose bars are nodes of its own accessibility provider, one with a negative id; `?bars=none` has none, `?bars=broken` throws as they are read, `?bars=late` comes after 1 s and has nodes only while accessibility is on, `?bars=renamed` renames a bar after a tap without a frame, `?bars=live` has live regions (a bar, a TextView, a layout, one behind a sheet) above the chart, changed by a tap on it, `?bars=churn` makes an empty chart again every 200 ms, `?bars=mixed` has two charts of one class, one of them empty (`ui-inspect-check.py`).
 `apksim://interop` opens `InteropActivity`: a LazyColumn of `AndroidView` TextViews ("Row 0".."Row 19", "tapped: Row N" after a tap); `nodes` and `tap-text` reach them because `Nodes.walkView` also walks the child views of a view that has an accessibility provider, as the platform's tree does (issue 478; `ci-smoke.sh`).
 `apksim://injected` opens `InjectedActivity`, which has no no-argument constructor: the test app's `ComposeAppComponentFactory` (its manifest's `appComponentFactory`) makes it, and it reads "injected: from-factory (instances N, intent=...)". A resize (`size`) and `recreate` make a new one through the factory (issue 867; robolectric-overrides.md `ActivityController`; `ci-smoke.sh`, `ActivityConformanceTest`).

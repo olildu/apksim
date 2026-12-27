@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.InvalidAlgorithmParameterException;
@@ -53,6 +54,7 @@ final class SimKeyStore {
   /** A trusted certificate, or a private key's chain with its own first: a lone {@link KeyCertificate} for a generated pair. */
   private static final Map<String, Certificate[]> CERTS = new TreeMap<>();
   private static Path file;
+  private static boolean writable;
 
   private SimKeyStore() {}
 
@@ -70,9 +72,61 @@ final class SimKeyStore {
   }
 
   private static synchronized void ensureLoaded() {
-    if (file != null) return;
+    if (file != null) {
+      Object now = shared ? stamp() : loaded;
+      // (No file: keys made in attachBaseContext went into a folder that the data slot has replaced since.)
+      if (shared && !now.equals(loaded) && !now.equals("none")) reload();
+      return;
+    }
     file = org.robolectric.RuntimeEnvironment.getApplication().getDataDir().toPath().resolve("apksim-keystore.properties");
+    if (shared) loaded = stamp();
     load();
+  }
+
+  /** Whether other processes of the app have the file too (AppProcesses, before any code of the app's). */
+  static volatile boolean shared;
+  /** Then, the file as this one last read or wrote it, for another's changes. */
+  private static Object loaded;
+
+  private static Object stamp() {
+    try {
+      var a = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      return java.util.List.of(String.valueOf(a.fileKey()), a.lastModifiedTime(), a.size());  // (each save is a new file)
+    } catch (IOException e) {
+      return "none";
+    }
+  }
+
+  private static void reload() {
+    loaded = stamp();
+    KEYS.clear();
+    CERTS.clear();
+    load();
+  }
+
+  /** Makes a change and saves it, when shared on what the others have saved, one at a time. */
+  private static synchronized void change(Runnable r) throws KeyStoreException {
+    if (!shared) {
+      requireWritable();
+      r.run();
+      save();
+      return;
+    }
+    ensureLoaded();
+    boolean interrupted = Thread.interrupted();  // a FileChannel does not lock for an interrupted thread
+    try (var lock = java.nio.channels.FileChannel.open(file.resolveSibling(file.getFileName() + ".lock"),
+        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE); var held = lock.lock()) {
+      requireWritable();
+      r.run();
+      save();
+      loaded = stamp();
+    } catch (IOException e) {
+      System.err.println("[apksim] cannot save the keystore: " + e);
+      requireWritable();
+      r.run();
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
   }
 
   /** Replaces the backing file and clears cached state; for unit checks on a plain JVM. */
@@ -80,20 +134,34 @@ final class SimKeyStore {
     KEYS.clear();
     CERTS.clear();
     file = backingFile;
-    if (backingFile != null) load();
+    loaded = null;
+    writable = false;
+    if (backingFile != null) {
+      if (shared) loaded = stamp();
+      load();
+    }
   }
 
   // ---------------------------------------------------------------- storage
 
   private static void load() {
-    if (!Files.exists(file)) return;
+    // A save replaces every alias. Only a known absence or a complete load makes that safe.
+    writable = false;
     Properties p = new Properties();
-    try (InputStream in = Files.newInputStream(file)) {
-      p.load(in);
+    try {
+      if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
+        writable = true;
+        return;
+      }
+      if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("expected a regular file");
+      try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+        p.load(in);
+      }
     } catch (IOException | RuntimeException e) {
-      System.err.println("[apksim] keystore file unreadable, starting empty: " + e);
+      System.err.println("[apksim] keystore file unreadable, writes disabled: " + e);
       return;
     }
+    boolean complete = true;
     Base64.Decoder b64 = Base64.getDecoder();
     for (String alias : p.stringPropertyNames()) {
       try {
@@ -116,14 +184,20 @@ final class SimKeyStore {
             CERTS.put(alias, new Certificate[] {
                 new KeyCertificate(KeyFactory.getInstance(v[1]).generatePublic(new X509EncodedKeySpec(bytes)))});
           case "cert" -> CERTS.put(alias, new Certificate[] {x509(bytes)});
-          default -> {
-            // Unknown entry from a newer format: skipped.
-          }
+          default -> throw new IllegalArgumentException("unknown entry kind");
         }
       } catch (java.security.GeneralSecurityException | RuntimeException e) {
-        System.err.println("[apksim] keystore entry " + alias + " unreadable, skipped: " + e);
+        complete = false;
+        System.err.println("[apksim] keystore entry " + alias + " unreadable, writes disabled: " + e);
       }
     }
+    writable = complete;
+  }
+
+  /** Under the store lock, before changing the cached entries or saving them directly. */
+  private static void requireWritable() throws KeyStoreException {
+    ensureLoaded();
+    if (!writable) throw new KeyStoreException("Cannot save the keystore after an incomplete load");
   }
 
   private static synchronized void save() {
@@ -164,12 +238,12 @@ final class SimKeyStore {
   }
 
   /** {@code chain} is null for a secret key. */
-  private static synchronized void put(String alias, Key key, Certificate[] chain) {
-    ensureLoaded();
-    KEYS.put(alias, key);
-    if (chain != null) CERTS.put(alias, chain);
-    else CERTS.remove(alias);
-    save();
+  private static synchronized void put(String alias, Key key, Certificate[] chain) throws KeyStoreException {
+    change(() -> {
+      KEYS.put(alias, key);
+      if (chain != null) CERTS.put(alias, chain);
+      else CERTS.remove(alias);
+    });
   }
 
   private static Certificate x509(byte[] der) throws CertificateException {
@@ -191,10 +265,10 @@ final class SimKeyStore {
   /** In place of whatever {@code alias} holds, a key too. */
   private static synchronized void putCertificate(String alias, Certificate cert) throws KeyStoreException {
     Certificate[] own = readBack(cert);
-    ensureLoaded();
-    KEYS.remove(alias);
-    CERTS.put(alias, own);
-    save();
+    change(() -> {
+      KEYS.remove(alias);
+      CERTS.put(alias, own);
+    });
   }
 
   // ---------------------------------------------------------------- JCA
@@ -317,13 +391,11 @@ final class SimKeyStore {
     }
 
     @Override
-    public void engineDeleteEntry(String alias) {
-      synchronized (SimKeyStore.class) {
-        ensureLoaded();
+    public void engineDeleteEntry(String alias) throws KeyStoreException {
+      change(() -> {
         KEYS.remove(alias);
         CERTS.remove(alias);
-        save();
-      }
+      });
     }
 
     @Override
@@ -385,8 +457,12 @@ final class SimKeyStore {
     }
 
     @Override
-    public void engineStore(OutputStream stream, char[] password) {
-      save();
+    public void engineStore(OutputStream stream, char[] password) throws IOException {
+      try {
+        change(() -> {});
+      } catch (KeyStoreException e) {
+        throw new IOException(e.getMessage(), e);
+      }
     }
 
     @Override
@@ -437,7 +513,11 @@ final class SimKeyStore {
       byte[] bytes = new byte[bits / 8];
       random.nextBytes(bytes);
       SecretKey key = new SecretKeySpec(bytes, algorithm);
-      put(spec.getKeystoreAlias(), key, null);
+      try {
+        put(spec.getKeystoreAlias(), key, null);
+      } catch (KeyStoreException e) {
+        throw new java.security.ProviderException(e);
+      }
       return key;
     }
   }

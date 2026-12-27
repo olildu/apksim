@@ -19,14 +19,25 @@ final class AppInfo {
   private static volatile String startActivity;
   private static volatile ParsedManifest parsed;
 
-  private record ReceiverSpec(String name, String exportedAttr, List<String> actions) {
+  private record ReceiverSpec(String name, String exportedAttr, String process, List<String> actions) {
     boolean isExported() {
       return exportedAttr != null && !exportedAttr.isEmpty() ? Boolean.parseBoolean(exportedAttr) : !actions.isEmpty();
     }
   }
 
   private record ParsedManifest(Path apk, Path manifestFile, String pkg, String applicationName, String process,
-      String appComponentFactory, int minSdk, int targetSdk, List<ReceiverSpec> receivers, boolean hasQueriesOrAll) {}
+      String appComponentFactory, int minSdk, int targetSdk, List<ReceiverSpec> receivers, boolean hasQueriesOrAll, boolean specialAccess, boolean guide,
+      ManifestProperties.BackInvoked backInvoked) {}
+
+  /** The manifest {@link #load} parsed when {@code sourceDir} is its APK, else null. */
+  private static ParsedManifest parsedFor(String sourceDir) {
+    ParsedManifest pm = parsed;
+    if (pm == null || sourceDir == null) return null;
+    if (!pm.apk.toString().equals(sourceDir) && !pm.apk.equals(Path.of(sourceDir).toAbsolutePath().normalize())) {
+      return null;
+    }
+    return pm;
+  }
 
   /**
    * Whether the launch APK's manifest declared {@code <queries>} or {@code QUERY_ALL_PACKAGES}, or null when
@@ -34,12 +45,18 @@ final class AppInfo {
    * XML parse of the manifest when neither is present.
    */
   static Boolean manifestHasQueriesOrAll(String sourceDir) {
-    ParsedManifest pm = parsed;
-    if (pm == null || sourceDir == null) return null;
-    if (!pm.apk.toString().equals(sourceDir) && !pm.apk.equals(Path.of(sourceDir).toAbsolutePath().normalize())) {
-      return null;
-    }
-    return pm.hasQueriesOrAll;
+    ParsedManifest pm = parsedFor(sourceDir);
+    return pm == null ? null : pm.hasQueriesOrAll;
+  }
+
+  /**
+   * The launch APK's {@code enableOnBackInvokedCallback} attributes, read by {@link #load} in its own pass, or null when
+   * {@code sourceDir} is not that APK: the package parser then reads the APK's manifest itself
+   * ({@link ManifestProperties#backInvoked}).
+   */
+  static ManifestProperties.BackInvoked backInvoked(String sourceDir) {
+    ParsedManifest pm = parsedFor(sourceDir);
+    return pm == null ? null : pm.backInvoked;
   }
 
   private AppInfo() {}
@@ -92,6 +109,11 @@ final class AppInfo {
       return pm.process != null ? pm.process : pm.pkg;
     }
 
+    private String fullProcess() {
+      String p = getProcessName();
+      return p.startsWith(":") ? pm.pkg + p : p;
+    }
+
     @Override
     public String getAppComponentFactory() {
       return pm.appComponentFactory;
@@ -117,6 +139,7 @@ final class AppInfo {
       if (receivers == null) {
         List<org.robolectric.manifest.BroadcastReceiverData> list = new ArrayList<>(pm.receivers.size());
         for (ReceiverSpec r : pm.receivers) {
+          if (AppProcesses.on && !AppProcesses.receivesHere(r.process, pm.pkg, fullProcess())) continue;
           Map<String, String> attrs = new LinkedHashMap<>();
           attrs.put("android:name", r.name);
           attrs.put("android:exported", Boolean.toString(r.isExported()));
@@ -129,6 +152,17 @@ final class AppInfo {
       }
       return receivers;
     }
+  }
+
+  /** Skip Settings registration and service discovery for apps with neither kind of special access. */
+  static boolean mayRequestSpecialAccess(String sourceDir) {
+    ParsedManifest pm = parsedFor(sourceDir);
+    return pm == null || pm.specialAccess;
+  }
+
+  static boolean hasSettingsGuide(String sourceDir) {
+    ParsedManifest pm = parsedFor(sourceDir);
+    return pm != null && pm.specialAccess && pm.guide;
   }
 
   private static final class ActivityEntry {
@@ -174,6 +208,11 @@ final class AppInfo {
     int[] minSdk = {0};
     boolean[] seenUsesSdk = {false};
     boolean[] hasQueriesOrAll = {false};
+    boolean[] specialAccess = {false}, pip = {false};
+    Boolean[] appBackInvoked = {null};
+    boolean[] backInvokedRef = {false};  // a flag that is a resource: the package parser resolves it (see below)
+    Map<String, Boolean> activityBackInvoked = new LinkedHashMap<>();
+    Map<String, String> aliasBackInvoked = new LinkedHashMap<>();  // alias to its target, for the flag
     Map<String, ActivityEntry> activities = new LinkedHashMap<>();
     List<ActivityEntry> activityOrder = new ArrayList<>();
     List<ReceiverSpec> receivers = new ArrayList<>();
@@ -202,7 +241,8 @@ final class AppInfo {
             }
           }
           case "queries" -> hasQueriesOrAll[0] = true;
-          case "uses-permission" -> {
+          case "uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m" -> {
+            if ("android.permission.SYSTEM_ALERT_WINDOW".equals(attrs.get(NS + "name"))) specialAccess[0] = true;
             if ("android.permission.QUERY_ALL_PACKAGES".equals(attrs.get(NS + "name"))) {
               hasQueriesOrAll[0] = true;
             }
@@ -214,6 +254,8 @@ final class AppInfo {
             if (p != null && !p.isEmpty()) processRef[0] = p;
             if (f != null && !f.isEmpty()) appFactoryRef[0] = fullName(pkgRef[0], f);
             if (n != null && !n.isEmpty()) appNameRef[0] = fullName(pkgRef[0], n);
+            appBackInvoked[0] = boolAttr(attrs.get(NS + "enableOnBackInvokedCallback"));
+            backInvokedRef[0] |= isRef(attrs.get(NS + "enableOnBackInvokedCallback"));
             addSeed(seeds, pkgRef[0], f);
             addSeed(seeds, pkgRef[0], n);
           }
@@ -230,15 +272,24 @@ final class AppInfo {
             if (!"false".equals(attrs.get(NS + "enabled"))) {
               String n = attrs.getOrDefault(NS + "name", "");
               if (!n.isEmpty()) {
-                curRec = new ReceiverSpec(fullName(pkgRef[0], n), attrs.get(NS + "exported"), new ArrayList<>());
+                curRec = new ReceiverSpec(fullName(pkgRef[0], n), attrs.get(NS + "exported"),
+                    attrs.get(NS + "process"), new ArrayList<>());
                 receivers.add(curRec);
               }
             }
           }
           case "activity", "activity-alias" -> {
+            if ("true".equals(attrs.get(NS + "supportsPictureInPicture"))) pip[0] = true;
             String n = attrs.getOrDefault(NS + "name", "");
             String full = fullName(pkgRef[0], n);
             ActivityEntry entry = new ActivityEntry(full, attrs.getOrDefault(NS + "enabled", ""), attrs.getOrDefault(NS + "targetActivity", ""));
+            // The framework reads the attribute for activities only: an alias takes its target's flag (below).
+            Boolean backInvoked = tag.equals("activity") ? boolAttr(attrs.get(NS + "enableOnBackInvokedCallback")) : null;
+            if (tag.equals("activity")) backInvokedRef[0] |= isRef(attrs.get(NS + "enableOnBackInvokedCallback"));
+            if (backInvoked != null) activityBackInvoked.put(full, backInvoked);
+            if (tag.equals("activity-alias") && !entry.targetActivity.isEmpty()) {
+              aliasBackInvoked.put(full, fullName(pkgRef[0], entry.targetActivity));
+            }
             activities.putIfAbsent(full, entry);
             activityOrder.add(entry);
             curAct = entry;
@@ -253,6 +304,7 @@ final class AppInfo {
           }
           case "action" -> {
             String an = attrs.get(NS + "name");
+            if ("android.accessibilityservice.AccessibilityService".equals(an)) specialAccess[0] = true;
             if (curFilter != null && "android.intent.action.MAIN".equals(an)) {
               curFilter.main = true;
             } else if (inRecFilter && curRec != null && an != null && !an.isEmpty()) {
@@ -283,8 +335,16 @@ final class AppInfo {
       }
     });
 
+    for (Map.Entry<String, String> alias : aliasBackInvoked.entrySet()) {
+      Boolean target = activityBackInvoked.get(alias.getValue());
+      if (target != null) activityBackInvoked.put(alias.getKey(), target);
+    }
+    // A resource-valued flag is left to the package parser (ManifestProperties.backInvoked): the resource's value depends on
+    // the configuration the device resolves it with, which this file's resources.arsc reader (Arsc) does not choose.
+    ManifestProperties.BackInvoked backInvoked = backInvokedRef[0] ? null
+        : new ManifestProperties.BackInvoked(appBackInvoked[0], Map.copyOf(activityBackInvoked));
     parsed = new ParsedManifest(apk, manifest, pkgRef[0], appNameRef[0], processRef[0], appFactoryRef[0], minSdk[0],
-        targetSdk[0], List.copyOf(receivers), hasQueriesOrAll[0]);
+        targetSdk[0], List.copyOf(receivers), hasQueriesOrAll[0], specialAccess[0], pip[0], backInvoked);
 
     if (needWrite && xml != null) {
       // Written beside it and renamed: processes started together (instrument.py --isolate) read it while others write.
@@ -461,6 +521,18 @@ final class AppInfo {
       best = Math.max(best, rank);
     }
     return best;
+  }
+
+  /** A boolean attribute's literal value; null when it is unset or a resource reference (see isRef). */
+  private static Boolean boolAttr(String s) {
+    if ("true".equals(s) || "false".equals(s)) return Boolean.parseBoolean(s);
+    Long v = s == null || isRef(s) ? null : intAttr(s, null);
+    return v == null ? null : v != 0;
+  }
+
+  /** Whether an attribute is a resource reference (Axml prints it as `@0x7f...`), not a literal. */
+  private static boolean isRef(String s) {
+    return s != null && s.startsWith("@");
   }
 
   /** An integer attribute's value: a literal, or a resource of the APK (Axml prints its id as `@0x7f...`); else null. */

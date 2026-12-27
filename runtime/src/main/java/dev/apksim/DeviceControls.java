@@ -15,6 +15,9 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.LocaleList;
+import android.os.Looper;
 import android.provider.Settings;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -47,6 +50,8 @@ final class DeviceControls {
   private volatile String hiddenBy;  // read from any thread (Host.processState)
   /** The watch's own screens while they are in front of the app (--launcher), else null. */
   private WearHome wearHome;
+  /** The tile the app in front was started from, which Back leads to, or null. */
+  private android.content.ComponentName startedFrom;
   /** The affinity of the task each activity is in, as far as the list of apps has asked ({@link #startFromLauncher}). */
   private final java.util.Map<ActivityController<? extends Activity>, String> taskOf = new java.util.WeakHashMap<>();
   private final Permissions permissions;
@@ -82,7 +87,7 @@ final class DeviceControls {
     "bars status toggle", "bars nav toggle", "rec save", "camera off", "camera pattern", "camera image {file}",
     "screenshot skin", "device pixel-10-pro-fold", "fold toggle", "network wifi toggle", "network cellular toggle",
     "device galaxy-s25", "device galaxy-s25-plus", "device galaxy-s25-ultra", "device galaxy-a56", "device galaxy-z-fold7",
-    "device galaxy-z-flip7", "device galaxy-z-trifold",
+    "device galaxy-z-flip7", "device galaxy-z-trifold", "debug taps toggle",
   };
   private static final int TAG_WIFI = 49;
   private static final int TAG_CELLULAR = 50;
@@ -105,6 +110,7 @@ final class DeviceControls {
   private static final int TAG_NAV_BAR = 41;
   private static final int TAG_LAYOUT_BOUNDS = 28;
   private boolean layoutBounds;
+  private static final int TAG_SHOW_TAPS = 58;
   private static final int TAG_BIOMETRICS_ENROLLED = 25;
   private static final int TAG_APPEARANCE = 8;
   private static final int TAG_SLOW_ANIMATIONS = 12;
@@ -114,6 +120,7 @@ final class DeviceControls {
 
   DeviceControls(Application app, ArrayDeque<ActivityController<? extends Activity>> stack, int w, int h,
       Resizer resizer) {
+    live = this;
     this.app = app;
     this.resizer = resizer;
     this.stack = stack;
@@ -122,6 +129,39 @@ final class DeviceControls {
     this.permissions = new Permissions(app);
     this.keyboard = new SoftKeyboard(app);
     if (System.getProperty("apksim.location") != null) location();  // --location: the fix is there before the first activity reads it
+    // An app's locale set in its Application.onCreate was kept until now (ShadowSimLocaleManager): applied on the main looper.
+    new Handler(Looper.getMainLooper()).post(ShadowSimLocaleManager::applyPending);
+  }
+
+  /** The running instance's controls: an app's own locale changes through them (ShadowSimLocaleManager). */
+  private static DeviceControls live;
+  /** The device's locale: --locale at launch, then the last `locale` command. An app's own locale falls back to it. */
+  private static Locale deviceLocale;
+
+  /** Whether the controls exist yet: an app's locale set before that waits (ShadowSimLocaleManager). */
+  static boolean ready() {
+    return live != null;
+  }
+
+  /** The device's locale, which an app's own locale goes back to when it is cleared. */
+  static Locale deviceLocale() {
+    if (deviceLocale != null) return deviceLocale;
+    // Before applyLaunchOptions the JVM default may already be the app's own locale (SlotDevice.launchAppLocale): the
+    // device's is --locale, else en-US, as without --locale.
+    Locale given = Locale.forLanguageTag(System.getProperty("apksim.locale", ""));
+    return given.getLanguage().isEmpty() ? Locale.US : given;
+  }
+
+  /**
+   * An app's own locale (LocaleManager.setApplicationLocales, ShadowSimLocaleManager): the change the `locale` command
+   * makes, except that the device's locale stays. Main thread. Nothing changes when the locale is already in effect.
+   */
+  static void setAppLocale(Locale locale) {
+    DeviceControls c = live;
+    if (c == null) return;
+    Configuration before = new Configuration(c.app.getResources().getConfiguration());
+    if (before.getLocales().get(0).equals(locale)) return;
+    c.changeLocale(locale.toLanguageTag(), before);
   }
 
   /** Launch options (--appearance, --locale, --font-scale), applied before the first activity starts. */
@@ -130,6 +170,10 @@ final class DeviceControls {
     if (appearance != null) overlayQualifiers(nightQualifier(appearance));
     String locale = System.getProperty("apksim.locale");
     if (locale != null) applyLocale(locale);
+    deviceLocale = app().getResources().getConfiguration().getLocales().get(0);
+    // The app's own locale, kept in its slot (ShadowSimLocaleManager): applied after the device's locale, which stays.
+    LocaleList own = ShadowSimLocaleManager.stored(app().getPackageName());
+    if (own != null && !own.isEmpty()) applyLocale(own.get(0).toLanguageTag());
     Device.configured = true;
     // --font-scale, else the last --setting system:font_scale (set before onCreate too, and reset since by setQualifiers).
     SlotDevice.applyFontScale();
@@ -168,6 +212,7 @@ final class DeviceControls {
   /** An activity is being started: the watch's own screens go, if one is shown, and the caller arranges the stack. */
   boolean leaveWearHome() {
     if (wearHome == null) return false;
+    startedFrom = wearHome.tile();
     wearHome.close();
     wearHome = null;
     hiddenBy = null;
@@ -178,8 +223,12 @@ final class DeviceControls {
 
   private String launcherCommand(String[] a) {
     String to = a.length > 1 ? a[1] : "status";
-    if (a.length > 2 || !java.util.List.of("status", WearHome.FACE, WearHome.APPS).contains(to)) return Answers.failed("usage: launcher [status|face|apps]");
+    if (a.length > 2 || !java.util.List.of("status", WearHome.FACE, WearHome.APPS, WearHome.TILES).contains(to)) return Answers.failed("usage: launcher [status|face|apps|tiles]");
     if (!launcher()) return Answers.failed("error: no launcher (start a watch with --launcher)");
+    if (to.equals(WearHome.TILES)) {
+      if (WearTiles.carousel(app).isEmpty()) return Answers.failed("error: no tiles: the app has none, or `tile remove` took them away (`tile show` brings one back)");
+      if (WearTiles.missing() != null) return Answers.failed("error: " + WearTiles.missing());
+    }
     if (to.equals("status")) return wearHome != null ? wearHome.screen() : hiddenBy != null ? hiddenBy : "app";
     if (hiddenBy == null) hide("home");
     if (wearHome == null) return Answers.failed("error: behind the " + hiddenBy + " screen");
@@ -516,7 +565,8 @@ final class DeviceControls {
     if (now - slowTickNanos < 300_000_000L || now - createdNanos < 1_000_000_000L) return;
     slowTickNanos = now;
     if (location != null) location.tick();
-    if (notifications != null || LazySystemServices.isLoaded("notification")) notifications().tick();
+    if ((notifications != null || LazySystemServices.isLoaded("notification")) && !AppProcesses.other()) notifications().tick();
+    followShowTaps();
     if (BackgroundWork.used(app) || LazySystemServices.isLoaded("jobscheduler")) background().tick();
     if (SimWindow.isHeadless()) return;
     if (clipboard == null) {
@@ -532,6 +582,28 @@ final class DeviceControls {
     if (text == null || text.equals(clipboardLast)) return;
     clipboardLast = text;
     clipboard.setPrimaryClip(ClipData.newPlainText("Mac", text));
+  }
+
+  /**
+   * debug taps [on|off|toggle]: Developer options' "Show taps" (TapSpots). Writes the setting, as the option does on a
+   * device, and follows it at once; with no argument, says whether it is on.
+   */
+  private String showTaps(String op) {
+    if (op != null) {
+      if (!op.matches("on|off|toggle")) return Answers.failed("usage: debug taps [on|off|toggle]");
+      android.content.ContentResolver cr = app.getContentResolver();
+      TapSpots.put(cr, op.equals("toggle") ? !TapSpots.setting(cr) : op.equals("on"));
+    }
+    followShowTaps();
+    return TapSpots.on ? "show taps on" : "show taps off";
+  }
+
+  /** Show taps follows its setting whoever wrote it: `settings put`, --setting, the app or a test (TapSpots). */
+  private void followShowTaps() {
+    if (TapSpots.follow(TapSpots.setting(app.getContentResolver()))) {
+      if (TapSpots.on) SimWindow.cursor(null);  // the spots show scripted fingers too
+      SimWindow.setMenuState(TAG_SHOW_TAPS, TapSpots.on);
+    }
   }
 
   /** The bars the device has, less those the app hid; dark icons and handle for light bars. */
@@ -643,8 +715,12 @@ final class DeviceControls {
       case "locale" -> {
         // locale fr-FR
         if (a.length < 2) return app.getResources().getConfiguration().getLocales().toLanguageTags();
-        applyLocale(a[1]);
-        return configurationChanged(before);
+        deviceLocale = Locale.forLanguageTag(a[1]);
+        // An app's own locale (LocaleManager) is in effect: the device's changes under it, and the app keeps its own. The
+        // app gets the device's locale back when it clears its own (ShadowSimLocaleManager.applyPending).
+        LocaleList own = ShadowSimLocaleManager.stored(app.getPackageName());
+        if (own != null && !own.isEmpty()) return "ok, the app's own locale " + own.get(0).toLanguageTag() + " stays";
+        return changeLocale(a[1], before);
       }
       case "fontscale" -> {
         // fontscale 1.3 (1 is the default; Android offers 0.85 to 2), or + and - for the next step
@@ -694,7 +770,7 @@ final class DeviceControls {
         return show();
       }
       case "launcher" -> {
-        // launcher [status|face|apps]: the watch's own screens (WearHome, --launcher); status answers app, face or apps.
+        // launcher [status|face|apps|tiles]: the watch's own screens (WearHome, --launcher); status answers app or one of them.
         return launcherCommand(a);
       }
       case "sysbars" -> {
@@ -862,11 +938,25 @@ final class DeviceControls {
       }
       case "tile" -> {
         // tile [status | list | show COMPONENT | refresh | remove]: a Wear OS tile of the app's, drawn as a watch draws it (WearTiles).
-        return WearTiles.command(app, intent -> {
+        // With --launcher it is beside the watch face; behind the lock screen, and without, an activity of its own.
+        return WearTiles.command(app, tile -> {
+          if (launcher() && (hiddenBy == null || wearHome != null)) {
+            if (hiddenBy == null) hide("home");
+            wearHome.show(tile);
+            return;
+          }
+          Intent intent = WearTiles.intent(app, tile);
           if (hiddenBy != null) show();
           ActivityController<? extends Activity> top = stack.peek();
           if (top != null) top.get().startActivity(intent);
           else app.startActivity(intent);
+        }, a);
+      }
+      case "complication" -> {
+        // complication [status | list | show COMPONENT [TYPE] | refresh | tap | remove]: a Wear OS complication of the app's, asked for its
+        // data as a watch face's slot asks (WearComplications). The source runs from the main looper, so a crash there is that looper's.
+        return WearComplications.command(app, () -> {
+          if (hiddenBy != null) show();
         }, a);
       }
       case "sensor" -> {
@@ -941,8 +1031,9 @@ final class DeviceControls {
         return processDeath();
       }
       case "debug" -> {
+        if (a.length >= 2 && a[1].equals("taps")) return showTaps(a.length > 2 ? a[2] : null);
         // debug layout on|off: Developer options' "Show layout bounds" (views and Compose).
-        if (a.length < 3 || !a[1].equals("layout") || !a[2].matches("on|off|toggle")) return Answers.failed("usage: debug layout on|off|toggle");
+        if (a.length < 3 || !a[1].equals("layout") || !a[2].matches("on|off|toggle")) return Answers.failed("usage: debug layout on|off|toggle, debug taps [on|off|toggle]");
         boolean on = a[2].equals("toggle") ? !layoutBounds : a[2].equals("on");
         layoutBounds = on;
         SimWindow.setMenuState(TAG_LAYOUT_BOUNDS, on);
@@ -1185,7 +1276,9 @@ final class DeviceControls {
     AgentEvents.note("screen", why);
     if (wear) {
       wearHome = new WearHome(app, this::startFromLauncher);
-      wearHome.show(WearHome.FACE);
+      if (startedFrom != null && !leaving) wearHome.show(startedFrom);
+      else wearHome.show(WearHome.FACE);
+      startedFrom = null;
       return "ok";
     }
     FrameStream.hidden(true);
@@ -1203,7 +1296,15 @@ final class DeviceControls {
   void taskToFront() {
     if (!"home".equals(hiddenBy)) return;
     if (SystemLink.linked()) System.err.println("[apksim] bringing the app's own task to the front: not done under apksim os");
-    else show();
+    else {
+      startedFrom = wearHome == null ? null : wearHome.tile();
+      show();
+    }
+  }
+
+  /** `restart`: the app no longer is one that a tile has started. */
+  void startedAnew() {
+    startedFrom = null;
   }
 
   /** Brings the app back from the home or lock screen. */
@@ -1583,7 +1684,9 @@ final class DeviceControls {
     for (int i = 0; i < DEVICE_MENU.length; i++) SimWindow.setMenuState(TAG_DEVICE_FIRST + i, DEVICE_MENU[i].equals(d.name()));
     SimWindow.setMenuState(TAG_DEVICE_PIXEL_FOLD, d.name().equals("pixel-10-pro-fold"));
     if (Fold.spec(d) != null) SimWindow.foldWarm();  // the fold animation's shaders, once a process
-    for (int t = TAG_DEVICE_NAMED_FIRST; t < MENU.length; t++) SimWindow.setMenuState(t, MENU[t].equals("device " + d.name()));
+    for (int t = TAG_DEVICE_NAMED_FIRST; t < MENU.length; t++) {
+      if (MENU[t].startsWith("device ")) SimWindow.setMenuState(t, MENU[t].equals("device " + d.name()));  // not Show Taps
+    }
     SimWindow.setMenuState(TAG_STATUS_BAR, SystemBars.statusBar(d));
     SimWindow.setMenuState(TAG_NAV_BAR, SystemBars.navBar(d));
     SimWindow.setMenuState(TAG_SLOW_ANIMATIONS, ValueAnimator.getDurationScale() > 1f);  // --anim-scale 10
@@ -1651,6 +1754,7 @@ final class DeviceControls {
         android.os.Bundle b = states.get(i);
         ActivityController<? extends Activity> c = org.robolectric.Robolectric.buildActivity(was.getClass(), was.getIntent());
         permissions.rebuilt(old.get(i), c);
+        TestActivities.ShadowSimActivity.replaced(was, c.get());
         c.create(b).start().restoreInstanceState(b).postCreate(b);
         if (i == old.size() - 1 && hiddenBy == null) {
           c.resume().visible();
@@ -1730,6 +1834,7 @@ final class DeviceControls {
     Activity a = c.get();
     c.configurationChange(new Configuration(a.getResources().getConfiguration()),
         a.getResources().getDisplayMetrics(), 0x80000000);
+    TestActivities.ShadowSimActivity.replaced(a, c.get());
     Host.arrange(new java.util.ArrayList<>(stack), hiddenBy != null);
     return true;
   }
@@ -1742,7 +1847,9 @@ final class DeviceControls {
     int[] n = {0};
     Crashes.app(() -> {
       for (ActivityController<? extends Activity> c : stack) {
+        Activity old = c.get();
         c.configurationChange(config, app.getResources().getDisplayMetrics(), changed);
+        TestActivities.ShadowSimActivity.replaced(old, c.get());
         n[0]++;
       }
       Host.arrange(new java.util.ArrayList<>(stack), hiddenBy != null);
@@ -1752,6 +1859,12 @@ final class DeviceControls {
       else show();  // no watch any more
     }
     return n[0];
+  }
+
+  /** The `locale` change: the locale applied, then the configuration change delivered (see configurationChanged). */
+  private String changeLocale(String tag, Configuration before) {
+    applyLocale(tag);
+    return configurationChanged(before);
   }
 
   /**

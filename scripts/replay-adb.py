@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Replays a flight recording (.apkrec, docs/flight-recorder.md) on a real device over adb.
 
-    scripts/replay-adb.py BUNDLE -s SERIAL [--apk APK] [--pace 1.0] [--capture FILE.mp4] [--dry-run]
+    scripts/replay-adb.py BUNDLE --dry-run
+    scripts/replay-adb.py BUNDLE -s SERIAL --yes [--apk APK] [--pace 1.0] [--capture FILE.mp4]
 
 To tell whether a bug is the app's or the simulator's: the checkpoint is put on the device, the journal after it is
 played as device input, and the report says what could not be.
@@ -20,12 +21,13 @@ played as device input, and the report says what could not be.
      keys and Back as keyevents, typed characters as `input text`, device commands (rotate, appearance, locale,
      fontscale, animscale, open, home) as `settings` / `cmd` / `am` calls. Anything else (two fingers, location,
      push, biometrics...) is skipped and listed.
-  6. --capture FILE records the device's screen (screenrecord, 3 minutes at most) next to the bundle's screen.avi,
-     and --logcat FILE writes the device's log of the replay.
+  6. --capture FILE records the Android device's screen (screenrecord, 3 minutes at most, unavailable on apksim's
+     own adb device), and --logcat FILE writes the device's log of the replay.
 
 The network is live: a device cannot be handed network.har's answers, so the app talks to its real servers, and the
 report says so. Typed characters that were left out of the recording (password fields, pasted text) are replayed as "x".
---dry-run prints the plan and the report without touching adb.
+Use a disposable device. Every live run requires --yes, even without checkpoint data. Only the app's data is
+backed up before replacement. Shared files and Settings can change permanently. --dry-run never calls adb.
 """
 import argparse
 import hashlib
@@ -39,9 +41,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 
-REMOTE = "/data/local/tmp/apksim-replay"
 KEYS = {"back": 4, "home": 3}
 
 
@@ -279,6 +281,12 @@ class Adb:
             raise SystemExit("adb %s failed: %s" % (" ".join(args[:3]), out.strip()))
         return out
 
+    def transfer(self, *args):
+        """A partial sync can leave files behind, including on an unsuccessful pull."""
+        out = self.run(*args)
+        if re.search(r"(?im)^(?:adb: )?(?:error|warning|failed)\b|permission denied|\bskipping\b|\b[1-9]\d* skipped", out):
+            fail("adb %s incomplete: %s" % (args[0], out.strip()[-200:]))
+
     def sh(self, line, **kw):
         return self.run("shell", line, **kw)
 
@@ -297,7 +305,7 @@ def fail(msg):
     sys.exit(1)
 
 
-def prepare(adb, plan, z, args, report, warn):
+def prepare(adb, plan, z, args, report, warn, resets):
     pkg = plan.pkg
     want = plan.man.get("apkSha256")
     if args.apk:
@@ -312,11 +320,16 @@ def prepare(adb, plan, z, args, report, warn):
     if want and not args.apk:
         with tempfile.TemporaryDirectory() as d:
             dest = os.path.join(d, "base.apk")
-            pulled = adb.run("pull", path[0][8:], dest, check=False)
-            got = sha256(open(dest, "rb").read()) if os.path.isfile(dest) else None
+            pulled = subprocess.run(adb.base + ["pull", path[0][8:], dest], capture_output=True, timeout=300)
+            got = None
+            if os.path.isfile(dest):
+                if pulled.returncode:
+                    fail("incomplete pull of the installed APK")
+                with open(dest, "rb") as f:
+                    got = sha256(f.read())
         if got is None:
             if args.require_build:
-                fail("could not pull the installed APK to check it: " + pulled.strip())
+                fail("could not pull the installed APK to check it: " + pulled.stderr.decode("utf-8", "replace").strip())
             report.append("build: could not be checked (the APK cannot be pulled from this device)")
         elif got != want and not args.allow_other_build:
             fail("the installed build differs from the recorded one (%s vs %s); --apk installs the right one, "
@@ -344,11 +357,12 @@ def prepare(adb, plan, z, args, report, warn):
         (report if ok else warn).append("locale %s %s" % (tag, "set" if ok else "NOT set: " + out))
     scale = (1.0, 1.0)
     if w and h and not args.scale_coordinates:
-        state["display"] = True
+        resets.append("size")
         adb.sh("wm size %dx%d" % (w, h))
         if dens:
+            resets.append("density")
             adb.sh("wm density %d" % round(dens * 160))
-        report.append("display set to %dx%d at %d dpi (reset at the end)" % (w, h, round((dens or 2) * 160)))
+        report.append("display set to %dx%d" % (w, h) + (" at %d dpi" % round(dens * 160) if dens else ""))
     elif w and h:
         out = adb.sh("wm size")
         # With an override, `wm size` prints the physical size first and the override second: the override is in effect.
@@ -359,17 +373,18 @@ def prepare(adb, plan, z, args, report, warn):
     return scale
 
 
-state = {"display": False}
 IDENTITY = {"secure/android_id", "global/device_name", "secure/bluetooth_address", "secure/bluetooth_name",
             "global/device_provisioned", "secure/user_setup_complete"}
 APP_DIRS = ("files", "databases", "shared_prefs", "cache", "code_cache", "no_backup")
 
 
 def data_path(adb, pkg):
-    """How the app's data can be written, found without changing anything: 'direct' (adb may write there), 'run-as'
-    (a debuggable build), or None."""
+    """Find direct, sim or run-as access without writing to the app directory."""
     data = "/data/data/" + pkg
-    ok, _ = adb.try_sh("mkdir -p %s/.apksim-probe && rm -rf %s/.apksim-probe" % (data, data))
+    # apksim's adb device exposes the slot directly, with no Android uid or SELinux labels.
+    if adb.sh("getprop apksim.package").strip() == pkg:
+        return "sim"
+    ok, _ = adb.try_sh("test -w " + data)
     if ok:
         return "direct"
     ok, _ = adb.try_sh("run-as %s true" % pkg)
@@ -379,7 +394,7 @@ def data_path(adb, pkg):
 def valid_tar(data):
     """True for a complete tar with at least one member; the stream must end with tar's zero blocks."""
     import tarfile
-    if len(data) < 1024 or data[-1024:].strip(b"\0"):
+    if len(data) < 1024 or len(data) % 512:
         return False
     try:
         n = 0
@@ -390,30 +405,72 @@ def valid_tar(data):
                     f = t.extractfile(m)
                     while f.read(1 << 20):
                         pass
-        return n > 0
+            # tarfile accepts EOF or even an invalid header at a member boundary. Its offset
+            # is the next header position, after the last member's payload and padding.
+            return n > 0 and len(data) >= t.offset + 1024 and not data[t.offset:].strip(b"\0")
     except (tarfile.TarError, EOFError, OSError):
         return False
+
+
+def matches_pull(adb, src, dest):
+    """Compare directories and regular file sizes, including empty files, before clearing a stopped app."""
+    remote = adb.sh("cd " + src + " && find . -type d -print -o -type f -exec stat -c '%s %n' {} +")
+    local = []
+    for root, _, files in os.walk(dest):
+        rel = os.path.relpath(root, dest)
+        here = "." if rel == "." else "./" + rel
+        local.append(here)
+        for name in files:
+            local.append("%d %s/%s" % (os.path.getsize(os.path.join(root, name)), here, name))
+    return bool(local) and sorted(local) == sorted(remote.splitlines())
 
 
 def back_up(adb, pkg, how, args, report):
     """The app's data as it is now, on this machine, before it is replaced."""
     d = args.backup_dir or os.path.join(os.getcwd(), "replay-backup-%s-%s" % (pkg, time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    os.chmod(d, 0o700)
-    if how == "direct":
-        out = adb.run("pull", "/data/data/" + pkg, d, check=False)
-        ok = not re.search(r"(?i)error|denied|failed", out)
+    try:
+        os.makedirs(d, mode=0o700)
+    except FileExistsError:
+        # An existing --backup-dir can hold other backups and have permissions of its own.
+        d = tempfile.mkdtemp(prefix="replay-", dir=d)
+    if how != "run-as":
+        src = "/data/data/" + pkg
+        adb.transfer("pull", src, d)
+        dest = os.path.join(d, pkg)
+        ok = os.path.isdir(dest) and not os.path.islink(dest)
+        if ok and how == "direct":
+            ok = matches_pull(adb, src, dest)
     else:
-        p = subprocess.run(adb.base + ["exec-out", "run-as %s tar -cf - ." % pkg], capture_output=True, timeout=600)
-        # exec-out does not carry the remote command's exit status, so the archive itself is the evidence: it must be a
-        # whole tar (every member read to its end, the end-of-archive blocks present), not diagnostics or a cut stream.
-        ok = p.returncode == 0 and valid_tar(p.stdout)
+        # Unlike exec-out, shell without a PTY carries the remote tar's exit status and
+        # separates diagnostics from the binary stream. Check the archive independently too.
+        p = subprocess.run(adb.base + ["shell", "-T", "run-as %s tar -cf - ." % pkg],
+                           capture_output=True, timeout=600)
+        ok = p.returncode == 0 and not p.stderr and valid_tar(p.stdout)
         if ok:
-            with open(os.path.join(d, "data.tar"), "wb") as f:
+            with open(os.path.join(d, "data.tar"), "xb") as f:
                 f.write(p.stdout)
     if not ok:
         fail("could not back up the app's current data (pass --no-backup to replace it anyway)")
+    print("replay-adb: backed up app data in " + d, file=sys.stderr)  # also visible if restore fails
     report.append("the app's previous data is saved in " + d)
+
+
+def finalizer_warning(warn, msg):
+    # A fatal launch or restore exits without printing the final report.
+    print("replay-adb: " + msg, file=sys.stderr)
+    warn.append(msg)
+
+
+def cleanup(adb, line, warning, warn):
+    """Report leftovers without replacing the original failure."""
+    try:
+        ok, out = adb.try_sh(line)
+        if ok:
+            return True
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out = str(e)
+    finalizer_warning(warn, warning + (": " + out if out else ""))
+    return False
 
 
 def restore_data(adb, plan, z, report, warn, args):
@@ -421,13 +478,9 @@ def restore_data(adb, plan, z, report, warn, args):
     zin = zipfile.ZipFile(io.BytesIO(z.read("checkpoint/data.zip")))
     if "package" in zin.namelist() and zin.read("package").decode().strip() != pkg:
         fail("data.zip is for another package")
-    # Before anything on the device changes: can the data be written at all, and does the person agree to replace it.
     how = data_path(adb, pkg)
     if how is None:
         fail("the app's data cannot be written: the build must be debuggable (run-as) or adb root")
-    if not args.yes:
-        fail("replaying replaces %s's data, /sdcard files and Settings values on this device with the checkpoint's; "
-             "it is backed up first. Pass --yes to go on" % pkg)
     if not args.no_backup:
         back_up(adb, pkg, how, args, report)
     with tempfile.TemporaryDirectory(prefix="replay-adb-") as stage:
@@ -444,7 +497,8 @@ def restore_data(adb, plan, z, report, warn, args):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(dest, "wb") as f:
                 f.write(zin.read(n))
-            count += 1
+            if n.startswith("slot/"):
+                count += 1
         slot, dev = os.path.join(stage, "slot"), os.path.join(stage, "device")
         sp = os.path.join(dev, "settings.properties")
         if os.path.isfile(sp):
@@ -469,39 +523,46 @@ def restore_data(adb, plan, z, report, warn, args):
                 warn.append("%d Settings values could not be written (secure/global need the WRITE_SECURE_SETTINGS permission "
                             "or a rooted device)" % bad)
         if os.path.isdir(os.path.join(dev, "sdcard")):
-            out = adb.run("push", os.path.join(dev, "sdcard") + "/.", "/sdcard/", check=False)
-            if re.search(r"(?i)error|denied|failed", out):
-                warn.append("/sdcard was NOT fully put back: " + out.strip().splitlines()[-1])
-            else:
-                report.append("/sdcard put back")
+            adb.transfer("push", os.path.join(dev, "sdcard") + "/.", "/sdcard/")
+            report.append("/sdcard put back")
         data = "/data/data/" + pkg
         # The app's own folders are emptied first, so state the checkpoint does not have (an empty snapshot included) is gone.
-        if how == "direct":
+        if how != "run-as":
             ok, out = adb.try_sh("rm -rf %s && mkdir -p %s" % (" ".join("%s/%s" % (data, d) for d in APP_DIRS), data))
             if not ok:
                 fail("could not clear the app's data folders: " + out)
             if not os.path.isdir(slot):
                 report.append("the checkpoint's app data is empty: the app's folders were emptied")
                 return
-            probe = adb.run("push", slot + "/.", data + "/", check=False)
-            if re.search(r"(?i)error|denied|failed", probe):
-                fail("could not push the app's data: " + probe.strip()[-150:])
-            # Pushed as adb's user (root on such a device): give it to the app's uid and relabel it.
-            adb.try_sh("u=$(stat -c %%u %s) && chown -R $u:$u %s && restorecon -R %s" % (data, data, data))
-            report.append("app data (%d files) pushed straight into %s and handed to the app's uid" % (count, data))
+            adb.transfer("push", slot + "/.", data + "/")
+            if how == "direct":
+                ok, out = adb.try_sh("u=$(stat -c %%u %s) && chown -R $u:$u %s" % (data, data))
+                if not ok:
+                    fail("could not give the restored data to the app's uid: " + out)
+                ok, out = adb.try_sh("restorecon -R " + data)
+                if not ok:
+                    fail("could not restore the app's SELinux labels: " + out)
+            report.append("app data (%d files) pushed straight into %s" % (count, data))
             return
-        clear = "; ".join("rm -rf ./%s" % d for d in APP_DIRS)
-        copy = clear + ("; cp -R %s/. ." % REMOTE if os.path.isdir(slot) else "")
+        copy = "rm -rf " + " ".join("./" + d for d in APP_DIRS)
+        remote = None
+        if os.path.isdir(slot):
+            remote = "/data/local/tmp/apksim-replay-" + uuid.uuid4().hex
+            adb.sh("mkdir " + remote)  # exclusive: never clean up another run's staging area
         try:
-            if os.path.isdir(slot):
-                adb.sh("rm -rf %s; mkdir -p %s" % (REMOTE, REMOTE))
-                adb.run("push", slot + "/.", REMOTE + "/")
-                adb.sh("chmod -R a+rX %s" % REMOTE)
+            if remote:
+                adb.transfer("push", slot + "/.", remote + "/")
+                adb.sh("chmod -R a+rX " + remote)
+                copy += " && cp -R %s/. ." % remote
             ok, out = adb.try_sh("run-as %s sh -c %s" % (pkg, shlex.quote(copy)))
+            if not ok:
+                fail("could not put the app's data back through run-as: " + out)
         finally:
-            adb.sh("rm -rf " + REMOTE, check=False)  # also after a failed push or Ctrl-C: it holds private data
-        if not ok:
-            fail("could not put the app's data back through run-as: " + out)
+            if remote:
+                cleaned = cleanup(adb, "rm -rf " + remote,
+                                  "could not clear staging, private app data may remain at " + remote, warn)
+        if remote and not cleaned:
+            sys.exit(1)  # even a successful restore must stop before launch if staging was left readable
         report.append("app data (%d files) copied in through run-as" % count)
 
 
@@ -549,6 +610,9 @@ def describe(plan, args):
     """The plan as lines, for --dry-run: what would be sent to the device, in order."""
     dev = plan.device
     out = []
+    if args.apk:
+        out.append("install -r " + shlex.quote(args.apk))
+    out.append("am force-stop " + plan.pkg)
     if plan.has_data:
         out.append("restore the checkpoint's app data, /sdcard and Settings values for " + plan.pkg)
     if plan.font:
@@ -563,12 +627,58 @@ def describe(plan, args):
     return out
 
 
+def save_capture(adb, cap, pid, remote, dest, report, warn):
+    """Stop our recorder. Keep its file on the device unless a complete copy reached a new local file."""
+    try:
+        time.sleep(1)
+        if cap.poll() is None and re.fullmatch(r"[1-9][0-9]+", pid):
+            adb.sh("kill -INT " + pid, check=False)
+        if cap.wait(timeout=10) != 0:
+            raise ValueError("screenrecord failed")
+        size = int(adb.sh("stat -c %s " + remote).strip())
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(dest))) as d:
+            tmp = os.path.join(d, "capture.mp4")
+            adb.transfer("pull", remote, tmp)
+            if size <= 0 or os.path.getsize(tmp) != size:
+                raise ValueError("incomplete movie")
+            os.link(tmp, dest)  # publish without replacing a file created while the replay ran
+    except (OSError, ValueError, subprocess.TimeoutExpired, SystemExit) as e:
+        finalizer_warning(warn, "could not save the screen capture (%s). Check the device at %s" % (e, remote))
+        try:
+            if cap.poll() is None:
+                cap.kill()
+                cap.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as stop_error:
+            finalizer_warning(warn, "could not stop the capture client: " + str(stop_error))
+        return
+    report.append("device screen recorded to " + dest)
+    cleanup(adb, "rm " + remote + " && rmdir " + os.path.dirname(remote),
+            "movie saved locally, but device cleanup failed for " + remote, warn)
+
+
+def save_logcat(adb, dest, report, warn):
+    """Keep even a partial log out of diagnostics and publish only a completed dump."""
+    try:
+        # Adb.run includes stdout in its failure message. A failed dump can contain private log lines.
+        dump = subprocess.run(adb.base + ["logcat", "-d"], capture_output=True, timeout=300)
+        dump.check_returncode()
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(dest))) as d:
+            tmp = os.path.join(d, "logcat")
+            with open(tmp, "xb") as f:
+                f.write(dump.stdout)
+            os.link(tmp, dest)  # a concurrent writer keeps its file
+    except (OSError, subprocess.SubprocessError) as e:
+        finalizer_warning(warn, "could not save logcat to %s: %s" % (dest, e))
+        return
+    report.append("device log written to " + dest)
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument("bundle")
     ap.add_argument("-s", "--serial")
     ap.add_argument("--apk")
-    ap.add_argument("--yes", action="store_true", help="agree to replace the app's data, /sdcard and Settings values")
+    ap.add_argument("--yes", action="store_true", help="allow live replay, including changes to app data, shared files and Settings")
     ap.add_argument("--backup-dir", help="where the app's current data is saved first (default ./replay-backup-PKG-TIME)")
     ap.add_argument("--no-backup", action="store_true", help="replace the data without saving it first")
     ap.add_argument("--allow-other-build", action="store_true")
@@ -599,17 +709,33 @@ def main():
         report.append("dry run: nothing was sent to the device")
         ops = describe(plan, args)
     else:
+        if not args.yes:
+            fail("live replay can install and stop the app, replace app data and shared files, change Settings "
+                 "and send input. Use a disposable device and pass --yes, or preview with --dry-run")
+        for dest in (args.capture, args.logcat):
+            if dest and os.path.lexists(dest):
+                fail("output already exists: " + dest)
+        if args.capture and args.logcat and os.path.abspath(args.capture) == os.path.abspath(args.logcat):
+            fail("--capture and --logcat need separate files")
         adb = Adb(args.serial)
         adb.run("get-state")
+        # AdbShell has a timed screenrecord but no recorder PID, kill, stat or rmdir.
+        if args.capture and adb.sh("getprop apksim.package").strip():
+            fail("--capture is unavailable on apksim's adb device. Replay without --capture")
+        resets = []
+        logging = False
         cap = None
         capture_pid = ""
         try:
-            scale = prepare(adb, plan, z, args, report, warn)
+            scale = prepare(adb, plan, z, args, report, warn, resets)
             if args.logcat:
-                adb.run("logcat", "-c", check=False)
+                adb.run("logcat", "-c")
+                logging = True
             if args.capture:
-                # Its own pid is kept, so ending the replay stops this recording and no other.
-                cap = subprocess.Popen(adb.base + ["shell", "echo $$; exec screenrecord --time-limit 180 /sdcard/apksim-replay.mp4"],
+                folder = "/sdcard/apksim-replay-" + uuid.uuid4().hex
+                adb.sh("mkdir " + folder)
+                remote = folder + "/screen.mp4"
+                cap = subprocess.Popen(adb.base + ["shell", "echo $$; exec screenrecord --time-limit 180 " + remote],
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
                 capture_pid = (cap.stdout.readline() or "").strip()
                 time.sleep(1)
@@ -625,25 +751,12 @@ def main():
             time.sleep(2)
             played = play(adb, plan, scale, args, warn)
         finally:
-            if state["display"]:
-                adb.sh("wm size reset; wm density reset", check=False)
+            for setting in resets:
+                cleanup(adb, "wm %s reset" % setting, "could not reset display " + setting, warn)
             if cap is not None:
-                time.sleep(1)
-                if capture_pid.isdigit():
-                    adb.sh("kill -INT " + capture_pid, check=False)
-                time.sleep(2)
-                if cap.poll() is None:
-                    cap.terminate()
-                pulled = adb.run("pull", "/sdcard/apksim-replay.mp4", args.capture, check=False)
-                adb.sh("rm /sdcard/apksim-replay.mp4", check=False)
-                if os.path.isfile(args.capture) and "error" not in pulled.lower():
-                    report.append("device screen recorded to " + args.capture)
-                else:
-                    warn.append("the screen capture could not be saved: " + pulled.strip()[:150])
-            if args.logcat:
-                with open(args.logcat, "w") as f:
-                    f.write(adb.run("logcat", "-d", check=False))
-                report.append("device log written to " + args.logcat)
+                save_capture(adb, cap, capture_pid, remote, args.capture, report, warn)
+            if logging:
+                save_logcat(adb, args.logcat, report, warn)
     result = {
         "package": plan.pkg,
         "bundle": os.path.basename(args.bundle),

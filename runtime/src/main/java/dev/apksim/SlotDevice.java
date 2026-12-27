@@ -37,10 +37,14 @@ import org.robolectric.util.ReflectionHelpers;
  * a --setting of one goes through that control's code instead. bluetooth_on is not kept either: the adapter's state
  * follows --bluetooth (default on) at every launch, and a --setting of it is refused with a pointer there. Nor are the
  * keys that follow the radios, the appearance and the like ({@link DeviceSettings#LIVE}).
+ *
+ * <p>The app-level locales an app sets with LocaleManager are in {@code app-locales.properties} beside them, keyed by
+ * package, as a device keeps them across the app's process restarts ({@link #setAppLocales}).
  */
 final class SlotDevice {
   private static final String SETTINGS = "settings.properties";
   private static final String INSTALL_TIME = "install-time";
+  private static final String APP_LOCALES = "app-locales.properties";
   /** Keys that the device controls own. */
   private static final Set<String> NOT_KEPT =
       Set.of("global/animator_duration_scale", "system/font_scale", "global/bluetooth_on");
@@ -86,12 +90,13 @@ final class SlotDevice {
 
     // The launch's seeds set the device up once: an app that restarted its process (Restarts) finds /sdcard and the
     // settings as it left them.
-    boolean restarted = Restarts.restarted();
+    boolean restarted = Restarts.restarted() || AppProcesses.other();  // (another process of the app: they are there)
     if (!restarted) seedFiles(sd);
     // --data-file is written at every launch, a restarted app's too (issue 752): it says how this app starts.
     // (a task restore, an update adb installed and `am force-stop` keep the app’s latest writes)
-    if (Restarts.restoreId() == null && !Updates.justInstalled() && !Restarts.stopped()) seedDataFiles(slot);
+    if (!AppProcesses.other() && Restarts.restoreId() == null && !Updates.justInstalled() && !Restarts.stopped()) seedDataFiles(slot);
     defaults = snapshot();
+    restoreAppLocales(d, System.getProperty("apksim.package"));
     Map<String, String> stored = read(d.resolve(SETTINGS));
     stored.forEach((k, v) -> {
       if (!DeviceSettings.LIVE.contains(k.startsWith(DELETED) ? k.substring(DELETED.length()) : k)) apply(k, v);
@@ -104,6 +109,36 @@ final class SlotDevice {
     // Ctrl-C or SIGTERM on a cold launch, or the app's System.exit, end the JVM past every other flush: a value set
     // within the last 250 ms would be lost. A no-op once close() has run, so never the reset's defaults.
     Runtime.getRuntime().addShutdownHook(new Thread(SlotDevice::close, "apksim-slot-settings"));
+  }
+
+  /**
+   * The app's own locale as its slot keeps it, read before the slot is taken: SimRunner's configuration makes the
+   * Application's resources and JVM default that locale, as {@link DeviceControls#applyLaunchOptions} does later.
+   * Null when the slot keeps none, or when --fresh or --avd-wipe clears it (as {@link #take} does).
+   */
+  static String launchAppLocale() {
+    String pkg = System.getProperty("apksim.package");
+    if (pkg == null || TestActivities.testRun()) return null;
+    if (Boolean.getBoolean("apksim.fresh") && !Restarts.restarted()) return null;
+    try {
+      Path slot = Storage.peekDataDir(Path.of(System.getProperty("apksim.cacheRoot")), pkg);
+      if (slot == null) return null;
+      if (Host.avdWipeDue(Host.avdWipeMarker(pkg, slot))) return null;  // --avd-wipe clears the slot, as usePersistentDataDir does
+      String tags = appLocales(dirFor(slot)).get(pkg);
+      if (tags == null || tags.isEmpty()) return null;
+      return tags.split(",")[0];  // LocaleManager's first entry is the one that applies
+    } catch (IOException | RuntimeException e) {
+      return null;  // the slot is taken later and reports its own problem
+    }
+  }
+
+  /**
+   * The app's stored locales become what LocaleManager reports from the start (ShadowSimLocaleManager). A damaged file
+   * counts as none. Applied to the configuration later, at launch (DeviceControls.applyLaunchOptions).
+   */
+  private static void restoreAppLocales(Path d, String pkg) {
+    if (pkg == null) return;
+    ShadowSimLocaleManager.restore(pkg, appLocales(d).get(pkg));
   }
 
   /**
@@ -412,9 +447,38 @@ final class SlotDevice {
 
   /** Every way a running instance ends, and a checkpoint. Cookies only here, not every 250 ms: they are asked of WebKit. */
   static synchronized void flush() {
+    if (AppProcesses.other()) return;  // the app's default process keeps the slot, and this one's copy of it is older
     Runnable write = cookies;
     if (write != null) write.run();
     flushSettings();
+  }
+
+  /**
+   * An app-level locale list the app set through LocaleManager (ShadowSimLocaleManager), as BCP 47 tags; null or empty
+   * removes it. Kept beside the settings: the next launch of the slot starts with it (restoreAppLocales). Last writer
+   * wins. Nothing once close() has run, as for the settings.
+   */
+  static synchronized void setAppLocales(String pkg, String tags) {
+    if (dir == null) return;
+    Map<String, String> m = new TreeMap<>(appLocales(dir));
+    if (tags == null || tags.isEmpty()) m.remove(pkg);
+    else m.put(pkg, tags);
+    Path file = dir.resolve(APP_LOCALES);
+    try {
+      if (m.isEmpty()) Files.deleteIfExists(file);
+      else write(file, m, "Each app's LocaleManager locales, as BCP 47 tags, by package");
+    } catch (IOException e) {
+      System.err.println("[apksim] could not save app locales: " + e);
+    }
+  }
+
+  /** The app locales of a slot's device folder by package; none when the file is missing or damaged. */
+  private static Map<String, String> appLocales(Path d) {
+    try {
+      return read(d.resolve(APP_LOCALES));
+    } catch (IOException | IllegalArgumentException e) {
+      return new TreeMap<>();  // damaged: the next setAppLocales rewrites it
+    }
   }
 
   /**
@@ -422,6 +486,7 @@ final class SlotDevice {
    * close() has run (before Robolectric's reset after Host.run, which puts the defaults back).
    */
   private static synchronized void flushSettings() {
+    if (AppProcesses.other()) return;
     if (LazyBinderServices.healthInitialized()) dev.apksim.health.Health.flush();  // Health Connect's records, kept beside these (health.store)
     if (dir == null) return;
     Map<String, String> now;
@@ -432,7 +497,7 @@ final class SlotDevice {
     }
     if (now.equals(saved)) return;
     try {
-      write(dir.resolve(SETTINGS), now);
+      write(dir.resolve(SETTINGS), now, "Settings.Global/Secure/System that differ from apksim's defaults (\"!\" + key: deleted)");
       saved = now;
     } catch (IOException e) {
       System.err.println("[apksim] could not save settings: " + e);
@@ -523,12 +588,12 @@ final class SlotDevice {
     return m;
   }
 
-  private static void write(Path file, Map<String, String> m) throws IOException {
+  private static void write(Path file, Map<String, String> m, String comment) throws IOException {
     Properties p = new Properties();
     p.putAll(m);
     Path tmp = file.resolveSibling(file.getFileName() + Storage.tmpTag());
     try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-      p.store(w, "Settings.Global/Secure/System that differ from apksim's defaults (\"!\" + key: deleted)");
+      p.store(w, comment);
     }
     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
   }

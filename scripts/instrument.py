@@ -115,7 +115,10 @@ gets failure.txt (if apksim wrote none) and process.txt (exit status, stderr tai
 (a property, and screen.png as a [[ATTACHMENT|...]] in system-out, relative to the XML), and DIR/index.html shows
 them all. With --apksim, DIR is the path that apksim sees (relative to the mounted folder) and --bundles-local the
 same folder here. apksim's other bundle options (--bundles-on all, --bundles-max N, --bundles-redact REGEX) go after --
-(the redactions apply to process.txt too). An earlier run's bundles in DIR are removed first.
+(the redactions apply to process.txt too).
+For --bundles, --record-dir and --coverage, give empty directories or unchanged outputs from a completed run with
+the same output types. The runner clears only verified outputs. Use new directories after interruption or manual edits.
+Bundles and movies may share a directory. Keep coverage and other files separate.
 --record failed|all --record-dir DIR: a movie of each test (apksim's TestRecorder, issue 132), headless: Motion-JPEG
 DIR/<class>/<method>-<hash>.avi (the bundle folder's name), kept for a failed test, or for every test with `all`, and
 linked from the JUnit XML (a property, and a [[ATTACHMENT|...]] in system-out, relative to the XML). It works with or
@@ -123,8 +126,7 @@ without --isolate and --bundles (the movie may share the bundles folder). A test
 drawn after a window traversal, at most --record-fps (default 15, up to 30) times a second of real time, fitted into
 --record-size WxH (default 1280x720, never enlarged); a still screen repeats its last frame, so the movie runs in real
 time, and a test that never shows a window has none. The movie of a test whose process died or was killed is
-unfinished (no index). With --apksim, DIR is the path apksim sees and --record-local the same folder here. An earlier
-run's movies in DIR are removed first.
+unfinished (no index). With --apksim, DIR is the path apksim sees and --record-local the same folder here.
 --record-format mp4 writes DIR/<class>/<method>-<hash>.mp4 instead (issue 454): H.264 (avc1, yuv420p, even sizes, the
 --record-fps rate with a frame the encoder skips shown twice as long, moov before mdat), encoded by apksim's own encoder (VideoToolbox on the Mac, OpenH264 in the Linux image), so a
 browser plays it and no ffmpeg is needed. Where no encoder opens (Linux without libopenh264) apksim says so once on stderr
@@ -151,7 +153,7 @@ long tests start early but not together (stacked at the start, a machine's heavi
 test's own timeout); `longest-first`; `suite` keeps the suite's order.
 """
 import argparse, collections, concurrent.futures, functools, glob, hashlib, html, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading
-import time
+import contextlib, fcntl, stat, time
 import accounting
 import affected
 import capacity
@@ -189,6 +191,7 @@ ACCOUNT = accounting.Account()  # every process's CPU, memory and time in a slot
 SPAWN_DELAY = float(os.environ.get("INSTRUMENT_CHECK_SPAWN_DELAY", 0))  # instrument-check.py: widen that window
 CLEANUP_DELAY = float(os.environ.get("INSTRUMENT_CHECK_CLEANUP_DELAY", 0))  # and the main thread's container cleanup
 IN_STOP = [False]  # stop() is under way: a second signal changes nothing
+SIGNAL_AGAIN = 0.2  # seconds a signal's handler gets to run before the signal is sent again (repeat_signals)
 WAITED = []  # with APKSIM_JOBS: the seconds each process (with --workers, each worker) waited for its slot
 REMEMBERED = [None]  # this suite's record of test times (suitetimes.Suite), or None
 RECALLED = [False]  # this run was planned by it
@@ -262,7 +265,8 @@ def spawn(app, test, extra_args, apksim_opts, pooled=False, booted=None):
         cidfile = os.path.join(cid_dir, "cid")
         # (-i: a pooled process's stdin, where its test comes, must reach the container)
         launcher = launcher[:run + 1] + ["--cidfile", cidfile] + (["-i"] if pooled else []) + launcher[run + 1:]
-    cmd = launcher + ["--instrument", test]
+    # Only the runner's blocks describe tests. A test's sendStatus can use the very same keys and codes.
+    cmd = launcher + ["--instrument", test, "--jvm", "-Dapksim.runnerStatusOnly=true"]
     for k, v in extra_args:
         cmd += ["-e", k, v]
     if REAP_EARLY or EXIT_MARKS:  # the process reports its exit status ahead of its teardown, and what the teardown cost
@@ -675,6 +679,26 @@ def interrupted(signum, frame):
         if MAIN_SPAWNING[0]:
             return
     stop(signum)
+
+
+def repeat_signals():
+    """Sends a signal to the main thread again until interrupted() has run. Python runs a handler on the main thread
+    between two bytecodes, so one whose signal comes just before that thread blocks (in the pool's results, say) runs
+    only when it wakes, which with a test that hangs is never (issue 1284). The wakeup descriptor gets the signal's
+    number at once, whatever the main thread is doing, and a signal that finds the thread blocked ends the wait."""
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+    main = threading.main_thread().ident
+
+    def repeat():
+        signum = os.read(r, 1)[0]
+        time.sleep(SIGNAL_AGAIN)
+        while not STOPPING:
+            signal.pthread_kill(main, signum)
+            time.sleep(SIGNAL_AGAIN)
+
+    threading.Thread(target=repeat, name="signals", daemon=True).start()
 
 
 def stop(signum):
@@ -1105,40 +1129,152 @@ def died(st):
     return st.startswith(("apksim ", "not run:", "timed out "))
 
 
-def clear_bundles(local):
-    """Removes an earlier run's bundles from DIR, once before this run's processes start, so that a test passing now
-    is not linked to its old failure: index.html and the folders that are bundles (they hold failure.txt or
-    process.txt), then class folders left empty. Anything else in DIR stays."""
-    if not os.path.isdir(local):
-        return
-    for stale in ("index.html", "index.json"):
-        if os.path.exists(os.path.join(local, stale)):
-            os.remove(os.path.join(local, stale))
-    for c in os.listdir(local):
-        cdir = os.path.join(local, c)
-        if os.path.islink(cdir) or not os.path.isdir(cdir):  # (a link may lead out of DIR: never followed)
-            continue
-        for b in os.listdir(cdir):
-            bdir = os.path.join(cdir, b)
-            if not os.path.islink(bdir) and os.path.isdir(bdir) and {"failure.txt", "process.txt"} & set(os.listdir(bdir)):
-                shutil.rmtree(bdir)
-        if not os.listdir(cdir):
-            os.rmdir(cdir)
+OUTPUT_RECEIPT = ".apksim-instrument"
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+COVERAGE_FILE = r"(cov-\d+-[0-9a-f]+|universe-[0-9a-f]{16})\.cov"
 
 
-def clear_recordings(local):
-    """Removes an earlier run's movies from DIR (<class>/<method>-<8 hex>.avi), once before this run starts."""
-    if not os.path.isdir(local):
+def output_entry(kinds, path, name, info, tests):
+    """Only generated names, and at completion only for tests that ran. Never adopt links or special files."""
+    if stat.S_ISDIR(info.st_mode):
+        if not path:
+            return "coverage" not in kinds and (tests is None or name in tests)
+        if len(path) != 1 or "bundles" not in kinds:
+            return False
+        stem = name
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+    elif not path:
+        if "coverage" in kinds:
+            return name in ("index.html", "jacoco.xml", "lcov.info", "coverage.json") or re.fullmatch(COVERAGE_FILE, name)
+        return "bundles" in kinds and name in ("index.html", "index.json")
+    elif len(path) == 2:
+        return name in INDEX_KEYS or name == "worker.txt"
+    else:
+        movie = re.fullmatch(r"(.*)\.(avi|mp4|json|mp4\.part|mp4\.tmp)", name)
+        if "recordings" not in kinds or not movie:
+            return False
+        stem = movie[1]
+    return re.fullmatch(r"[A-Za-z0-9._-]{0,60}-[0-9a-f]{8}", stem) and (tests is None or stem in tests[path[0]])
+
+
+def output_tree(fd, kinds, tests=None, previous=None, retained=None):
+    """Inventory a dedicated output folder, at most class/bundle/file deep.
+    During removal use the open parent, rechecking each entry against the inventory, never a path from disk.
+    Retain the identities of class folders left for Finder so they qualify at completion even on a filtered run."""
+    entries = {}
+    if retained is None:
+        retained = {}
+
+    def visit(parent, path):
+        keep = False
+        for name in sorted(os.listdir(parent)):
+            if not path and name == OUTPUT_RECEIPT:
+                continue
+            key = path + (name,)
+            s = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if name == ".DS_Store":
+                # Bundles.capture empties the test folder itself, even if we leave a file there.
+                if len(path) >= 2 or not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+                    raise ValueError(f"cannot safely preserve {os.path.join(*key)!r}")
+                keep = True
+                continue
+            # CoverageDump.put can die before rename. These never enter a report or our deletion inventory.
+            if not path and "coverage" in kinds and stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and re.fullmatch(
+                    COVERAGE_FILE + r"\.\d+-[0-9a-f]+\.tmp", name):
+                continue
+            directory = stat.S_ISDIR(s.st_mode)
+            identity = (s.st_dev, s.st_ino, s.st_mode)
+            if not directory:  # the children account for directory changes, except Finder's own file
+                identity += (s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            valid = retained.get(key) == identity or output_entry(kinds, path, name, s, tests)
+            if not valid or (previous is not None and previous.get(key) != identity):
+                raise ValueError(f"unexpected or changed entry {os.path.join(*key)!r}")
+            if previous is None:
+                entries[key] = identity
+            if directory:
+                child = os.open(name, DIRECTORY, dir_fd=parent)
+                try:
+                    if visit(child, key) and previous is not None:
+                        retained[key] = identity
+                        continue
+                finally:
+                    os.close(child)
+            if previous is not None:
+                (os.rmdir if directory else os.unlink)(name, dir_fd=parent)
+        return keep
+
+    visit(fd, ())
+    root = os.fstat(fd)
+    # Compare identities and timestamps without rereading every movie or storing any paths in the receipt.
+    fingerprint = (root.st_dev, root.st_ino, sorted(kinds), entries)
+    return entries, hashlib.sha256(repr(fingerprint).encode()).digest()
+
+
+def prepare_outputs(a, stack, error):
+    """Check every local output before clearing any. A receipt is a fingerprint, never a list of paths to delete."""
+    folders = {}
+    for kind, remote, local in (("bundles", a.bundles, a.bundles_local), ("recordings", a.record_dir, a.record_local),
+                                ("coverage", a.coverage, a.coverage_local)):
+        if remote:
+            folder = (local or remote).rstrip("/") or "/"
+            if os.path.islink(folder) or os.path.islink(os.path.normpath(folder)):
+                error(f"{folder}: use an empty output directory, not a symlink")
+            folders.setdefault(os.path.realpath(folder), set()).add(kind)
+
+    for folder, kinds in folders.items():
+        if "coverage" in kinds and len(kinds) > 1:
+            error("--coverage needs its own directory")
+        if any(folder != other and os.path.commonpath([folder, other]) == folder for other in folders):
+            error("output directories cannot be nested")
+
+    outputs, stale = {}, {}
+    try:
+        for folder, kinds in folders.items():
+            os.makedirs(folder, exist_ok=True)
+            fd = os.open(folder, DIRECTORY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            outputs[folder] = fd, kinds, {}
+            names = os.listdir(fd)
+            if names == [".DS_Store"]:
+                output_tree(fd, kinds)
+            elif names:
+                if OUTPUT_RECEIPT not in names:
+                    raise ValueError("no record of a completed run")
+                receipt = os.stat(OUTPUT_RECEIPT, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(receipt.st_mode) or receipt.st_nlink != 1 or receipt.st_size != 32:
+                    raise ValueError("invalid output receipt")
+                stale[folder], digest = output_tree(fd, kinds)
+                with os.fdopen(os.open(OUTPUT_RECEIPT, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as f:
+                    if f.read(33) != digest:
+                        raise ValueError("output changed since the previous run")
+
+        for folder, entries in stale.items():
+            fd, kinds, retained = outputs[folder]
+            os.unlink(OUTPUT_RECEIPT, dir_fd=fd)
+            output_tree(fd, kinds, previous=entries, retained=retained)
+    except (OSError, ValueError) as e:
+        error(f"cannot reuse {folder}: {e}. Choose a new, empty output directory")
+    return outputs
+
+
+def finish_outputs(outputs, results):
+    """Only a completed run (including failed tests) makes its unchanged outputs reusable."""
+    if not outputs:
         return
-    for c in os.listdir(local):
-        cdir = os.path.join(local, c)
-        if os.path.islink(cdir) or not os.path.isdir(cdir):
-            continue
-        for f in os.listdir(cdir):
-            if re.search(r"-[0-9a-f]{8}\.(avi|mp4|json|mp4\.part|mp4\.tmp)$", f) and os.path.isfile(os.path.join(cdir, f)):
-                os.remove(os.path.join(cdir, f))
-        if not os.listdir(cdir):
-            os.rmdir(cdir)
+    tests = collections.defaultdict(set)
+    for c, m, *_ in results:
+        if c:
+            tests[c].add(os.path.basename(bundle_folder(c, m)))
+    for folder, (fd, kinds, retained) in outputs.items():
+        try:
+            entries, digest = output_tree(fd, kinds, tests, retained=retained)
+            if entries or os.listdir(fd):  # even if all that remains is an unfinished coverage write
+                with os.fdopen(os.open(OUTPUT_RECEIPT, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd), "wb") as f:
+                    f.write(digest)
+        except (OSError, ValueError) as e:
+            print(f"cannot mark {folder} for reuse: {e}. Choose a new directory next time", file=sys.stderr)
 
 
 def collect_recordings(local, results):
@@ -1830,6 +1966,8 @@ def check_options(p, a, argv, passthrough):
         p.error("--prewarm on|off|N: N processes kept booted ahead (on: twice -j)")
     if a.test_timeout < 0:
         p.error("--test-timeout SEC: 0 for no limit, else the seconds a process may go without a test starting or ending")
+    if a.bundles_local and not a.bundles:
+        p.error("--bundles-local needs --bundles DIR")
     if a.bundles:
         try:
             redactions(passthrough)
@@ -1877,10 +2015,15 @@ def timings_given(a, error):
 
 
 def main():
+    with contextlib.ExitStack() as stack:
+        run(stack)
+
+
+def run(stack):
     global TEST_TIMEOUT, REAP_EARLY, EXIT_MARKS
     argv, passthrough = split_arguments(sys.argv[1:])
     if any(x.split("=")[0] == "--suites" for x in argv):
-        sys.exit(suites.main(sys.modules[__name__], argv, passthrough))
+        sys.exit(suites.main(sys.modules[__name__], argv, passthrough, stack))
     p = options()
     a = p.parse_args(argv)
     remembers = timings_given(a, p.error)
@@ -1893,20 +2036,14 @@ def main():
     REAP_EARLY, EXIT_MARKS = (a.reap_early if a.isolate else 0), a.exit_marks
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
+    repeat_signals()
+    outputs = prepare_outputs(a, stack, p.error)
     redact = []
     if a.bundles:
         redact = redactions(passthrough)
         passthrough = passthrough + ["--bundles", a.bundles]
-        clear_bundles(a.bundles_local or a.bundles)
-        os.makedirs(a.bundles_local or a.bundles, exist_ok=True)
     if a.coverage:
         cov_dir = a.coverage_local or a.coverage
-        os.makedirs(cov_dir, exist_ok=True)
-        for old in glob.glob(os.path.join(cov_dir, "cov-*.cov")) + glob.glob(os.path.join(cov_dir, "universe-*.cov")) \
-                + [os.path.join(cov_dir, f) for f in ("jacoco.xml", "lcov.info", "index.html", "coverage.json")]:
-            # an earlier run's counts are not this one's, nor its build's list of methods, nor its reports
-            if os.path.exists(old):
-                os.remove(old)
         passthrough = passthrough + ["--coverage", a.coverage]
     if a.record:
         passthrough = passthrough + ["--record", a.record, "--record-dir", a.record_dir]
@@ -1916,8 +2053,6 @@ def main():
             passthrough += ["--record-fps", str(a.record_fps)]
         if a.record_format:
             passthrough += ["--record-format", a.record_format]
-        os.makedirs(a.record_local or a.record_dir, exist_ok=True)
-        clear_recordings(a.record_local or a.record_dir)
     if a.apksim:
         LAUNCHER[:] = shlex.split(a.apksim)
 
@@ -2243,9 +2378,10 @@ def main():
         affected.write_deps(a.record_deps, RECORDED, [a.app, a.test])
     if a.coverage:
         try:
-            coverage.write_reports(a.coverage_local or a.coverage, mapping=a.mapping, source_prefix=a.source_prefix)
+            coverage.write_reports(glob.escape(cov_dir), out=cov_dir, mapping=a.mapping, source_prefix=a.source_prefix)
         except SystemExit as e:  # no process wrote a file (nothing ran): the run's own result decides the exit
             print(e, file=sys.stderr)
+    finish_outputs(outputs, results)
     if selected is not None and not selected:
         print("no test is affected by the change", file=sys.stderr)
         sys.exit(0)

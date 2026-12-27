@@ -144,8 +144,8 @@ takes the same text out of the requests that carried it: while it leaves charact
 a save every request begun after they were typed whose body or URL holds them (each character as itself,
 percent-encoded or a JSON escape; 4 characters or more, not inside a longer word; the `input` channel must be on) is
 written with as many `x` in their place and marked `_apksimRedactedInput`. The
-recorded body is then the one the replay sends, and matches exactly; the bundle no longer holds the password in its
-HAR either. A marked entry also answers a request with its method and URL whose body differs (`matched:
+recorded body is then the one the replay sends, and matches exactly; the bundle no longer holds the password in the
+requests of its HAR either. A marked entry also answers a request with its method and URL whose body differs (`matched:
 ["redacted-input"]`): the body is the part the replay cannot type, for instance when Delete was used in a way the
 recorder's count missed. Why not match every sign-in on method and URL alone: `--network-match method,url` does that
 for every request of the replay, so two POSTs to one URL with different bodies get each other's answers; the mark
@@ -186,8 +186,12 @@ failed in the recording, instead of the app retrying against 599s.
 
 ## Passwords in a recording
 
-A recording never holds a password typed into it, so by default a replay types `x` for each character. To replay a
-sign-in with the real one, have apksim keep passwords apart from the recordings:
+Recognized password input is left out of `input.jsonl` and matched values are redacted from recorded request bodies and
+URLs, so by default a replay types `x` for each character. Checkpoints still include raw saved instance state
+(`checkpoint/state.bin`, which can hold a password field's text) and app data (`checkpoint/data.zip`), alongside screen
+frames, logs, and response bodies, so treat signed-in recordings as private
+([flight-recorder.md](flight-recorder.md#privacy)). To replay a sign-in with the real password, have apksim keep
+passwords apart from the recordings:
 
 ```
 apksim rec secrets on            # once; off | list | forget ID|all
@@ -198,7 +202,8 @@ apksim replay --secrets off session.apkrec               # x, as before
 
 - **Off until you turn it on.** On, instances started from then on keep each password typed into a password field, when
   a recording with it is saved, in `secrets/ID.sealed` in the state folder (`~/Library/Application Support/apksim` for an installed release on a Mac), until `forget`. The recording has only the ID, the names (`s1`, `s2`)
-  and lengths, so it can be sent to someone else; they give their own with `--secrets FILE`.
+  and lengths for the sealed secrets (its checkpoint still holds raw saved state and app data, so treat a signed-in
+  bundle as private); another user can supply their own values with `--secrets FILE`.
 - **Who can open them.** The recorder runs in the app's sandbox with a public key only (`~/.apksim-secrets/public.key`,
   which an app may read and not change), so no app can open what it or another sealed. The private key is in your login
   Keychain, which the sandbox cannot reach (`scripts/check-secrets.sh --keychain` tries it); `apksim replay` reads it outside the sandbox. Anything that runs as you
@@ -297,6 +302,11 @@ connect come out as recorded and the GET is unmatched with `--network-ignore-que
 entry is unmarked with another body is unmatched with `--network-match method,url` named. Each replay's `requests` and
 summary line are checked. `--image` runs every launch in the Linux image (CI: `scripts/ci-smoke.sh`).
 
+Run `scripts/replay-check.py APP.apk [OUT] --secrets` separately on the host to check password replay with a
+temporary key pair and recording store. The check also edits a replay journal in that temporary state to
+verify that a changed journal prevents password entry. Use a separate disposable OUT for each run. The check
+empties it first and leaves the test recordings and reports there.
+
 `scripts/check-replay-match.sh` (`ReplayMatchCheck`, CI's quick checks) checks the matching itself on a plain JVM: the
 forms left-out text is found in, the marked entry, loose query values, failed connects and the report's counts.
 
@@ -329,8 +339,13 @@ build was found, 1 when not (the oldest already bad, the newest good, nothing re
 frame is that build's capture of the same event (label and recorded offset, or its own `end`), as a capture missing in either replay
 shifts the point numbers; with none, the page shows no last good frame.
 
-Checked with `scripts/bisect-rec-check.py APP.apk [OUT] [--image IMAGE] [--changed APK]`: the Trips rename recorded,
-then six builds: the app twice, an unsigned APK (skipped: "signed by another key than the recorded build"), the app,
+Run `scripts/bisect-rec-check.py APP.apk [OUT | --out-parent DIR] [--image IMAGE] [--bundle BUNDLE] [--changed APK]`
+to check the bisect. Give a new or empty OUT, or omit it to keep each run in a fresh directory under
+`work/bisect-check` or the specified DIR. Use a path without symlinks. The check prints the output directory.
+Use `--bundle` to reuse an earlier recording of the Trips rename.
+
+The check records the Trips rename unless given a bundle, then tries six builds in order. It uses the app twice,
+an unsigned APK (skipped with "signed by another key than the recorded build"), the app,
 and the app with `--feature dev.apksim.testapp.rename_v2` twice. The first midpoint lands on the unsigned build, so the
 search goes around it; it must name build 5 first bad and build 4 last good, having replayed at most 5 of the 6, and
 the page must hold the four frames. With `--changed APK`, a build of the test app with one word of source changed

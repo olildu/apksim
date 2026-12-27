@@ -10,7 +10,7 @@ title: "Debug Android apps: breakpoints, logcat, layout"
 - **Crashes.** An uncaught exception ends the app as on a device: `FATAL EXCEPTION` with the stack goes to the log (`adb logcat`, and stderr), and the exit status is 10. An app's own default exception handler replaces apksim's. `--jvm -Dapksim.crashes=log` logs it and keeps running.
 - **Startup timing.** `--jvm -Dapksim.timing=verbose` prints each startup stage's time.
 - **Frames.** `frames`, `fps` and `shaders` show where frame time goes, and which shaders run on the GPU. See [GPU fallbacks](#gpu-fallbacks) below.
-- **Layout and accessibility.** `debug layout on` shows layout bounds for Views and Compose. `a11y show` marks unlabeled controls and touch targets under 48 dp. `screenreader on` makes the app see a TalkBack-like
+- **Layout and accessibility.** `debug layout on` shows layout bounds for Views and Compose. `debug taps on` shows a spot under each finger in the Mac window, as Show taps does on a device. `a11y show` marks unlabeled controls and touch targets under 48 dp. `screenreader on` makes the app see a TalkBack-like
   screen reader. `next`, `previous` and `activate` then move the focus and double-tap, and each reply is what would be
   spoken ("Save, Button, double tap to activate"). `traversal` lists every stop in order, with "Unlabeled" where a
   label is missing, and `log` returns what was said and announced. It is text only, with no speech engine, and not yet available in `--instrument` test runs.
@@ -22,6 +22,11 @@ Send `frames`, exercise a screen, then send `frames` again. The second reply cou
 left work to the CPU since the first call. For example, `gpuFallbacks=12 affectedFrames=4 peakPerFrame=3 shaderInput=12`
 means 12 rejected shader draws across four frames, up to three per frame. `stats` gives the total since
 launch. `shaders` gives the running counts by reason alongside the GPU runs and bitmap cache hits.
+
+On a Mac, look under `scaled bitmaps` to see how many copies apksim has made (`made`), reused (`hits`)
+and kept (`cached`, with their size in MB). A photo list can have many more copies made than kept.
+After two frames without reuse, apksim drops a one-off copy from the cache. Android can still draw
+the recorded image. Reused copies can stay cached for up to 120 frames after their last use.
 
 The totals include deliberate CPU work. A screen that redraws small icons can have a high
 `affectedFrames` count even when it meets every frame deadline. Check the reasons alongside the

@@ -14,7 +14,7 @@ title: "Environment variables, JVM switches and files"
 | `APKSIM_STANDBY_REFILL=0` | A launch's instance doesn't start the next standby itself (`apksim serve` sets it for its sessions and refills the standby itself, none while its sessions are at `--max`) |
 | `APKSIM_STANDBYS=N` | Keep up to N warm-launch standbys ready (1 to 8, default 1), so several apps opened one after another all launch warm, each in its own process. Each waiting standby uses about 45 MB once idle (the test app's, measured for 0.92.0) |
 | `APKSIM_LOGCAT=1` | Copy the app's log output to stderr from the start |
-| `APKSIM_AAUDIO=1` | On a Mac, give native code AAudio output with callbacks (muted), and report SDK 37 to native property queries, so libraries such as Oboe start. Without it, or for recording, blocking writes and OpenSL ES, native audio does not work |
+| `APKSIM_AAUDIO=1` | On a Mac, give native code AAudio output with callbacks (muted), so libraries such as Oboe start. Without it, or for recording, blocking writes and OpenSL ES, native audio does not work |
 | `APKSIM_GLES_DIR` | On a Mac, the folder of the ANGLE libraries to use for OpenGL ES, instead of those from [`apksim gles install`](installation.md#flutter-apps-on-a-mac) or the Android SDK's emulator. The Mac releases 0.99.0 to 0.103.0 can load none of them, so Flutter apps do not start in them |
 | `APKSIM_APK_AOT=0` | Don't build or use per-APK startup caches (`cache/cds/`) on cold launches; `APKSIM_APK_AOT_AUTO=0` uses existing ones but builds none |
 | `APKSIM_TEST_AOT=N` | In test runs, build a startup cache for the app and its test APK in the background, once tests of N classes have run (32 is a good number). For running the same two APKs many times with a process per test: each process then takes 5-16% less CPU. The 8 pairs built last are kept, so it does not help a run over more. The processes of `--workers` use it but do not count towards N, and the build takes no slot of `APKSIM_JOBS`. Not set, none is built; one that exists is used, unless `APKSIM_APK_AOT=0` |
@@ -39,7 +39,8 @@ Pass these with `--jvm`, for example `--jvm -Dapksim.vsync=grid`.
 | `-XX:ReservedCodeCacheSize=N` | Code cache reservation for C1-only launches (default 64m: C1's own 48 MB default forced a full collection every ~7 MB of new code) |
 | `-Dapksim.agslCpu=true` | Compile the APK's AGSL shader text to native 4-wide NEON CPU code via `clang++` instead of Metal (macOS arm64; ~95 MB less active shader memory, slower first shader draw; syntax filter is not a security boundary — use only with trusted APKs) |
 | `-Dapksim.cpuLayerEffects=true` | Run layer shader effects on the CPU, as HWUI does (for comparisons) |
-| `-Dapksim.gpuBitmaps=false` | Resample scaled bitmaps on the CPU |
+| `-Dapksim.gpuBitmaps=false` | Let HWUI scale bitmaps on each draw and skip the scaled bitmap cache |
+| `-Dapksim.nativeGcMB=N` | Set the initial footprint growth that triggers a collection on native allocations (cold launches, 0 to disable). The default starts at 64 MB and drops to 32 MB on a Mac while young collections keep freeing at least half the allowance. Setting N skips this reduction. The threshold increases when little is freed. |
 | `-Dapksim.gpuBitmapsSnap=false` | Leave big scaled bitmap draws that land off whole pixels to the CPU, not snapped |
 | `-Dapksim.prewarmShaders=record\|true` | On a Mac, `record` saves the shaders a session ran on Metal when it exits normally, and `true` compiles them before the first activity (off by default, works on a warm launch; [Debugging](debugging.md#prewarm-shaders-on-a-mac)) |
 | `-Dapksim.shaderCache=false` | On a Mac, neither keep the shaders of an app's native OpenGL ES code between launches nor read the kept ones (works on a warm launch) |

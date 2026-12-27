@@ -146,7 +146,9 @@ checkpoint at all, the bundle can be read but not replayed.
 **A crash saves a bundle by itself.** When the app crashes with any channel on, the window is saved as
 `work/screenshots/<package>-<time>-crash.apkrec`, with the stack trace in its manifest. This happens before the process ends, and
 before the scratch folder that holds the checkpoints is deleted (`Crashes.terminate`), after up to 2 s for network
-answers the app already has and the network layer is still writing down. A crash before the first activity (in the
+answers the app already has and the network layer is still writing down. After saving the crash bundle, the recorder
+waits up to 30 s for earlier saves to finish. Both waits apply even if the crashing thread was already interrupted.
+A new interrupt or a timeout can still cut a save short. A crash before the first activity (in the
 Application's constructor or onCreate) saves what the launch's `net` and `db` channels have, with no checkpoint,
 input or screen. Under `apksim serve --allow-rec` and `apksim beam` the bundle goes to the session's recordings folder
 as `RID.apkrec` instead (`-Dapksim.rec.crashId`, `--rec-crash-id`, `--rec-crash-dir`), and the tab's end message names
@@ -205,14 +207,35 @@ Paste menu or an accessibility `setText` put in a Compose field is not. And a ch
 
 ## Replay on a real device: `scripts/replay-adb.py`
 
-To tell whether a bug is the app's or the simulator's, a recording can be played on a device over adb:
+Use a **disposable test device** to compare the app with the simulator. Preview the plan first.
 
 ```
-scripts/replay-adb.py session.apkrec -s SERIAL [--apk APK] [--pace 2] [--capture device.mp4] [--logcat device.log]
-scripts/replay-adb.py session.apkrec --dry-run       # the plan and the report, no device
+scripts/replay-adb.py session.apkrec --dry-run
+scripts/replay-adb.py session.apkrec -s SERIAL --yes [--apk APK] [--pace 2] [--capture device.mp4] [--logcat device.log]
 ```
 
-It replaces the app's data, `/sdcard` files and Settings values on the device, so it needs `--yes`, and it saves the app's current data first (`--backup-dir DIR`, default `./replay-backup-PKG-TIME`; `--no-backup` skips it). It finds out whether the data can be written at all before it changes anything. It checks the installed APK against `apkSha256` (`--apk` installs a file after checking it against the same hash),
+`--dry-run` never calls adb. Every live run needs `--yes`, even without `checkpoint/data.zip`. Without that
+archive the app starts with its existing data and there is no backup. Replay can still install and stop the
+app, change device settings and send input.
+
+With the archive, replay saves the app's current data after installation and force-stop, before replacing
+its folders. An empty snapshot clears those folders. The backup goes to `./replay-backup-PKG-TIME` or
+`--backup-dir DIR`, in a fresh subfolder if the directory already exists. Keep it private. `--no-backup`
+skips this safeguard. **The backup covers only app data.** Replay can overwrite matching shared files under
+`/sdcard` and set or delete Settings values. It does not back those up or undo changes after a failure.
+A failed backup stops replay before it clears the app's folders. It can leave a partial backup in the
+destination directory. Treat that copy as private and incomplete. A failed restore can leave partial changes.
+
+Use new filenames for `--capture` and `--logcat`. The latter clears the device's log buffer before recording.
+Replay refuses `--capture` on apksim's own adb device before making changes. Its shell supports timed
+`screenrecord` but lacks the commands replay needs to stop the recorder and verify the file.
+
+If replay is interrupted or cleanup fails, private app files can remain under
+`/data/local/tmp/apksim-replay-…` and a movie can remain under `/sdcard/apksim-replay-…`. Check the
+paths in the warnings. Recover any movie you need and remove only this run's files. A failed display
+reset can also leave a size or density override in place.
+
+The script checks the installed APK against `apkSha256` (`--apk` installs a file after checking it against the same hash),
 stops the app, puts the checkpoint's data back (`data.zip`'s app folder through `run-as`, so the build must be
 debuggable, or straight over adb where that may write; `/sdcard` by push; Settings values by `settings put`), sets
 the checkpoint's display with `wm size` / `wm density` (reset at the end; `--scale-coordinates` scales the input
@@ -226,7 +249,7 @@ extras and the saved instance state are parcels the script does not unparcel, so
 started; two-finger gestures, `location`, `push`, biometrics and the other commands adb cannot do are listed and
 skipped; characters left out of the recording (password fields, pasted text) are typed as `x`; `input text` drops
 characters other than letters, digits and `. , _ @ -` and a space. A drag is played as a swipe between its end
-points (`--path-steps N` cuts it into N). `scripts/replay-adb-check.py` checks the plan on a synthetic bundle.
+points (`--path-steps N` cuts it into N). `scripts/replay-adb-check.py` checks the plan and failure paths with synthetic bundles and a stand-in for adb.
 An opened URL is sent as `open` resolved it: a browser's intent (`BROWSABLE`), then a plain `VIEW` if no activity
 takes that.
 
@@ -248,5 +271,7 @@ the APK's path (`apkPath`) and signers (`apkSigners`).
 and uses the Trips tab (SQLite) and the network screen (OkHttp and HttpURLConnection). It sets the clipboard, turns
 the screen channel off and on, takes a checkpoint and reads it back, then saves. It checks the bundle: manifest, input
 events and commands, clipboard text left out, logcat, both fetches in the HAR with Authorization redacted, db calls
-with no values, a well-formed AVI, and data.zip holding the trips database. A second launch crashes on purpose and
-must leave a crash bundle with the exception and a checkpoint.
+with no values, a well-formed AVI, and data.zip holding the trips database. The last launch crashes on purpose and
+must leave a crash bundle with the exception and a checkpoint. The check runs with temporary state and looks for
+the crash only in that launch's screenshots folder. Give it a disposable OUT, which it empties first. The trace
+viewer check uses `OUT/bundles/window.apkrec` from the first launch.

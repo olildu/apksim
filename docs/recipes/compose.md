@@ -169,6 +169,125 @@ Publish **only** `results/all.xml` to your CI JUnit reader (individual per-suite
 | JaCoCo / LCOV / HTML coverage without rebuilding | `--coverage results/cov --source-prefix app/src/main/java/` (add `--mapping mapping.txt` for R8 builds) |
 | Highest PR throughput: run only tests affected by changed files | On `main`: `--record-deps deps.json.gz --xml timings.xml`. On PRs: generate `git diff --name-only origin/main...HEAD > changed.txt` on the host, mount the repo root at `/work`, and pass `--affected-by apks/deps.json.gz --changed @changed.txt --repo /work --ignore '*.md' --ignore '*/src/test/*' --timings apks/timings.xml --workers auto` (on macOS with `git` installed, `--diff origin/main...HEAD` works directly) |
 | Record video of failing tests | `--record failed --record-dir results/bundles` |
+| Opt-in adaptive UiAutomator waits (experimental, releases after `0.108.0`) | `-- --uia adaptive` (add `--realtime-clock` if the suite uses wall-clock waits; see [Adaptive UiAutomator waits](#adaptive-uiautomator-waits)) |
+
+### Adaptive UiAutomator waits
+
+`--uia classic` remains the default. For suites that use **UiAutomator** (`androidx.test.uiautomator`) —
+especially with `--realtime-clock` or on continuously animating screens — or suites with a dedicated custom
+polling helper, you can benchmark and opt into `--uia adaptive` (experimental, available in releases after
+`0.108.0`; see [docs/uiautomator-engine.md](../uiautomator-engine.md#adaptive-waits)).
+
+1. **Confirm your pinned release supports `--uia adaptive`** (never assume an older pinned tag has it):
+
+```bash
+# Linux Docker
+docker run --rm "ghcr.io/aglose/apksim:$APKSIM_VERSION" --help | grep -q -- '--uia .*adaptive'
+
+# Apple Silicon Mac
+apksim --help | grep -q -- '--uia .*adaptive'
+```
+
+2. **Benchmark `classic`, `engine`, and `adaptive` on the target runner** using identical APKs, filters, and
+   clock mode (append `--realtime-clock` after the final `--` if the suite requires real time). Because
+   ephemeral `docker run --rm` CI jobs start without saved `uia-v1-*` profiles, run each Linux Docker round
+   in its own fresh container (`--rounds 1`) and pool them with `throughput.py --table` so the median reflects
+   cold-profile CI runs rather than rounds 2–3 reusing round 1's profiles:
+
+```bash
+# Linux Docker (one fresh container per round, then pool results)
+image="ghcr.io/aglose/apksim:$APKSIM_VERSION"
+for i in 1 2 3; do
+  docker run --rm --init -v "$PWD/apks:/work" \
+    --entrypoint throughput.py "$image" \
+    app.apk test.apk \
+    --arm 'classic=--workers auto -- --uia classic' \
+    --arm 'engine=--workers auto -- --uia engine' \
+    --arm 'adaptive=--workers auto -- --uia adaptive' \
+    --rounds 1 --json "results/uia-r$i.json" --logs "results/uia-rounds-$i" \
+    -- --grant-permissions -- --timezone UTC
+done
+docker run --rm -v "$PWD/apks:/work" --entrypoint throughput.py "$image" \
+  --table results/uia-r1.json results/uia-r2.json results/uia-r3.json \
+  --markdown results/uia-times.md
+
+# Apple Silicon Mac (persistent cache; measures warm profiles on rounds 2-3 for identical APKs)
+python3 "$scripts/throughput.py" apks/app.apk apks/test.apk \
+  --arm 'classic=--workers auto -- --uia classic' \
+  --arm 'engine=--workers auto -- --uia engine' \
+  --arm 'adaptive=--workers auto -- --uia adaptive' \
+  --rounds 3 --json apks/results/uia-times.json --markdown apks/results/uia-times.md --logs apks/results/uia-rounds \
+  -- --grant-permissions -- --timezone UTC
+```
+
+3. **Verify exact XML equivalence and inspect adaptive diagnostics before adopting.** Run a fresh pass and
+   repeats with `-- --uia adaptive`, passing the **same** clock and device flags (including `--realtime-clock`
+   if used) to both `results/reference.xml` (Step A) and every adaptive run, then compare every report against
+   `results/reference.xml`:
+
+```bash
+image="ghcr.io/aglose/apksim:$APKSIM_VERSION"
+for run in uia-fresh uia-repeat1 uia-repeat2; do
+  docker run --rm --init -v "$PWD/apks:/work" -e APKSIM_TIMINGS=/work/timings \
+    --entrypoint instrument.py "$image" \
+    app.apk test.apk --workers auto --xml "results/$run.xml" --bundles "results/bundles/$run" \
+    --test-timeout 600 --grant-permissions -- --uia adaptive --timezone UTC
+done
+docker run --rm -v "$PWD/apks:/work" --entrypoint throughput.py "$image" \
+  --compare-xml results/reference.xml results/uia-fresh.xml results/uia-repeat1.xml results/uia-repeat2.xml
+```
+
+   Note that `instrument.py` suppresses child stderr on successful runs. To inspect the `[apksim] uia adaptive:`
+   and `[apksim] uia engine:` summary lines (or confirm a custom `pollMethod` matched), run one target test
+   class directly with `apksim --headless --uia adaptive --instrument`:
+
+```bash
+# Linux Docker (direct apksim run prints the [apksim] uia adaptive: summary on stderr)
+docker run --rm --init -v "$PWD/apks:/work" "ghcr.io/aglose/apksim:$APKSIM_VERSION" \
+  --headless --uia adaptive --permissions grant --timezone UTC \
+  --instrument test.apk -e class com.example.UiFlowTest app.apk
+```
+
+   Keep `--uia adaptive` only when every run matches `reference.xml` (same test identities, counts, skips,
+   and outcomes) and median wall time measurably improves. Pure Compose/Espresso suites that rarely call
+   UiAutomator usually see no benefit — leave them on default `classic`. To revert at any time, drop
+   `--uia adaptive`.
+
+4. **Enable selectively in `--suites`** when only some test APKs use UiAutomator:
+
+```text
+# apks/suites.txt
+app: app.apk test.apk --workers auto --grant-permissions
+e2e: app.apk e2e-test.apk --workers auto --grant-permissions -- --uia adaptive --realtime-clock
+```
+
+5. **Optional custom polling helper (`-Dapksim.uia.pollMethod`).** If your test harness has its own
+   deadline-based retry loop calling `Thread.sleep(long)` (2–100 ms) on each miss, you can test targeting
+   that single method alongside `--uia adaptive`:
+
+```bash
+docker run --rm --init -v "$PWD/apks:/work" -e APKSIM_TIMINGS=/work/timings \
+  --entrypoint instrument.py "ghcr.io/aglose/apksim:$APKSIM_VERSION" \
+  app.apk test.apk --workers auto --xml results/junit.xml --bundles results/bundles \
+  --test-timeout 600 --grant-permissions \
+  -- --uia adaptive --jvm -Dapksim.uia.pollMethod=com.example.TestDriver#awaitReady --timezone UTC
+```
+
+   Inspect the helper before enabling this: use it **only** for a dedicated condition-polling method with a
+   time deadline (matches Kotlin value-class mangled suffixes too). Never target fixed-retry-count loops,
+   gesture pacing, intentional delays, or retry checks with side effects. Verify the method name matched with
+   a direct `apksim --headless --uia adaptive --jvm -Dapksim.uia.pollMethod=... --instrument test.apk -e class ... app.apk`
+   run (which prints `[apksim] uia poll method: N sleeps, N ms trimmed` on stderr). Measure suite wall time
+   separately — the reported milliseconds count requested-sleep reductions, not wall-time savings.
+
+6. **Learned profile cache behavior in CI.** `--uia adaptive` stores bounded 512-byte confidence files
+   (`uia-v1-*`, confidence levels only — no UI text, selectors, or secrets) **per test** in the app's APK
+   cache keyed by the app and test APK content hashes, test name, qualifiers, and clock mode. A rebuilt APK
+   automatically starts fresh and a failing test drops its profile. Ephemeral `docker run --rm` CI jobs start
+   cold and learn within each test (reusing a profile inside the job only if the same test runs again in that
+   container, such as via `--retry-isolated`); persistent runners (such as self-hosted Apple Silicon Macs)
+   reuse profiles across repeated runs of identical APKs. Keep following the rule never to cache `cache/data`
+   or the full state folder across CI jobs.
 
 ## 4. Compose-specific flags and gotchas
 
@@ -220,7 +339,7 @@ permissions:
   contents: read
 
 env:
-  APKSIM_VERSION: '0.106.0'
+  APKSIM_VERSION: '0.108.0'
 
 jobs:
   android-tests:

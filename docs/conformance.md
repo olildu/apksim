@@ -108,6 +108,7 @@ or only with an `-e` switch.
 | NavigationComposeConformanceTest (rememberSaveable across back, predictive back) | 2 | 2 | 0 | |
 | RotationConformanceTest (no second pause on a rotation while stopped) | 1 | 1 | 1 | the pause fix |
 | ValueAnimatorConformanceTest (INFINITE read back, an endless animator still repeating after its fifth cycle) | 2 | 2, here with `--realtime-clock` | 2 | the repeat count |
+| ChoreographerThreadConformanceTest (frame after frame on a HandlerThread's Choreographer, two of them beside the main thread's, after one whose thread ended, one whose thread runs late) | 4 | 4, on a Wear OS 6 one | 4, with `--realtime-clock` | `ShadowSimDisplayEventReceiver` |
 | LatchConformanceTest (a CountDownLatch awaited for main-thread work: posts, delayed posts, no timeout, a timeout, a worker, an interrupt, FullyDrawnReporter, a worker and a timeout during an endless frame loop, a worker while a Runnable posts itself again) | 10 | 10 | 5, the frame loop's 2 in the default clock mode, the reposting Runnable's with `--realtime-clock` | the latch wait |
 | AppCallbacksConformanceTest (a singleton's activity and component callbacks heard in later tests and unregistered through the Application it kept, a per-Application one replaced, changes made while the next Application starts, a failed setup between tests) | 14 | the ones a device can run | 2 | AppCallbacks |
 
@@ -499,7 +500,7 @@ A running instance is hardly better than a test run; most of the test-only diffe
 
 (b) Cosmetic or by design: remaining permission checks apksim does not make (location, Settings, SMS, privileged identifiers); telephony, telecom, Bluetooth adapter getters, biometric `canAuthenticate`, password complexity, contact keys and advanced protection follow the grant (issue 955, `PermissionGuardsTest`); the `Build` fields (`robolectric`, `unknown`; `--build`); features not simulated (camera without `--camera fake`, microphone, telephony,
 webview, print, picture_in_picture); Wi-Fi, vibrator and Bluetooth capabilities at their default; a battery that is full and discharging, with nothing plugged in, where the emulator is on AC; no hardware keyboard; no translation service; accessibility,
-spell checking, widgets, accounts and bubbles, of which there are none; sensor ids; `Debug`'s heap statistics.
+spell checking, accounts and bubbles, of which there are none; widgets, of which the probe app has none and no home screen can pin one; sensor ids; `Debug`'s heap statistics.
 
 Not covered: getters with arguments beyond the hand-written ones, services reached through Google Play services or AndroidX, what a getter's value is beyond its class, setters and callbacks.
 

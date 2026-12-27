@@ -64,6 +64,12 @@ thread (its number as Java's lines have it, so the main thread's is the PID, but
 of its own, and a thread waiting in `nativeAwaitLog` does while nobody reads. A message of several lines is one entry a line, as logcat prints it. `flutter attach` and
 `flutter run` find the Dart VM's address in the line `I/flutter: The Dart VM service is listening on ...`, which the engine writes from C. `NativeLogTest`. (Java's own lines are kept from the
 first `logcat` on; the native queue holds what came before it.)
+`AdbLog.since` waits once and copies under the writers' lock. A caught-up reader gets an empty list. A reader
+at or behind the oldest entry gets a copy of the deque. For up to 128 newer lines it walks backwards and
+reverses the copy. Larger partial reads walk forwards. Clearing the log leaves the sequence number alone.
+On a Mac with the ring full and one `-v long -v epoch` follower, five bursts of 160 `log` commands over adb
+took 38.0 ms before and 6.5 ms after (median, four pairs of headless launches, ten ABBA blocks each).
+25 full raw dumps took 42.5 and 40.3 ms. A quiet follower still flushes on its 500 ms timeout to notice disconnects.
 Formats (issue 880, `LogcatFormat`): `-v brief|process|tag|thread|raw|time|threadtime|long` with `epoch`, `usec`, `nsec`,
 `uid`, `year`, `zone` and a zone's name, worded as AOSP's logprint.cpp (`epoch` right-aligned in 19 columns, `%19lld`;
 `uid` as getpwuid names it, `u0_a1`, when that fits 5 columns, else the number, then `:` before the pid, a space in
@@ -90,7 +96,14 @@ ground truth (no emulator image was at hand).
 `adb push/pull` (and `ls`) see `/data/data/PKG` = `/data/user/0/PKG` (the app's persistent data folder),
 `/sdcard` = `/storage/emulated/0` (the data slot's external storage, kept across launches: `SlotDevice`; per test in
 test runs) and `/data/local/tmp` (this
-instance's scratch); anything else is refused. `pm clear PKG` fails with a pointer to `--fresh` / `ctl.py erase`
+instance's scratch); anything else is refused. Each sync SEND creates a unique hidden sibling with `CREATE_NEW`
+and the `.adbpush` suffix MediaStore skips. A fixed name could truncate an unrelated file or leave another writer
+on a file already published. On DONE, close, mark as pushed and set the unsigned timestamp before the atomic rename.
+On failure or disconnect, try to close and remove only this transfer's staging file. Cleanup errors must leave
+the original FAIL or EOF intact. For file system errors the reply gives the device path and reason, omitting
+host paths. A hard kill or failed cleanup can leave a hidden partial file. Nothing sweeps these files because
+another push may still be writing one. The sender's mode is still ignored.
+`pm clear PKG` fails with a pointer to `--fresh` / `ctl.py erase`
 (here the instance is both the app's process and the device, and the app's open databases would outlive a delete).
 Tools with an on-device server work (checked with the Android CLI: `android layout`, `input tap|text|scroll|key`,
 `screen capture`): `adb install` (push + `pm install`, or `pm install-create/-write/-commit` as adblib streams it)
@@ -215,6 +228,21 @@ starts one. The command returns once that process has loaded the app, and the re
 
 ## Code notes
 - `AdbServer`, `AdbShell`, `AdbLog`, `UiDump`: the adb device (`--adb PORT`, see "adb device").
+- Raw `screencap` used to write a temporary PNG, read it with ImageIO and copy every pixel back to RGBA.
+  `RawScreencap` is a `shot --display` queued by the shell with space for a reply in memory. Headless,
+  `Host.copyDisplay` flushes deferred drawing and copies the latest opaque frame under the renderer's lock.
+  It takes the whole rectangle even on a watch, checks the channel order with `NativeBitmaps.bgra()` and keeps
+  no buffer between commands. A window (drawn system UI), a frame with alpha (Skia's rounding when undoing
+  premultiplication), no frame yet or a call already on the main thread still goes through the display PNG.
+  `-p` and names ending in `.png` keep the PNG itself. `ControlCheck` checks both channel orders and the alpha
+  fallback. `scripts/client-check.sh` compares the header and all the pixels with the PNG after a resize, the
+  files with stdout and the error on a read-only path. It checks the direct copy's verbose log line too,
+  since a fallback on every frame would give the same pixels.
+  On a Mac, 12 interleaved pairs against the headless test app's Home screen measured from opening the adb
+  `exec:` stream to reading its whole reply on loopback. Median raw capture time went from 109 to 13 ms at
+  822×1782 and 293 to 38 ms at 2560×1600. PNG took 35 and 34 ms on the phone and 90 ms on both builds on
+  the tablet. Both formats matched byte for byte at those sizes, at 1080×2400 and on a 454×454 watch with lazy
+  raster. No window measured.
 
 `--adb emulator` (issue 879; `EmulatorConsole`): adb's client sends `adb emu CMD` to an emulator's console, not to the
 device: `adb_send_emulator_command` takes the console port from an `emulator-N` serial (N; any other serial fails
@@ -273,10 +301,18 @@ Edit wizard does not write. `environments/` because Studio's Wipe Data (`AvdMana
 every entry of the folder but sdklib's `isFoundationalAvdFile` names (`config.ini`, `user-settings.ini`, `sdcard.img`,
 `userdata.img`, `boot.prop`, `environment.ini`, `environments`): anywhere else it took the shim and the marker, and
 the AVD could neither start nor be uninstalled. An AVD is apksim's only when `NAME.ini`'s folder holds that marker:
-`install` refuses another AVD's name, `uninstall` refuses another AVD. `install` writes each file through a `.tmp`
-and `NAME.ini` last, so an interrupted one leaves no AVD that Studio lists and apksim disowns; `--device` must be a
+`install` refuses another AVD's name, `uninstall` refuses another AVD. For a new AVD, `install` writes the marker
+and `apksim-app-data` (`kept`) under a private temporary folder beside `NAME.avd`, then renames the folder into
+place in one step. A retry either starts over or finds both files. `install` writes `NAME.ini` last, so Studio
+only lists the AVD once it has its shim. `--device` must be a
 name `Device.java` or `Fold.java` knows (`scripts/check-avd.sh` compares the lists) or a size, since the launcher's
 own error would not reach Studio as a `FATAL` line.
+
+**Registration lock.** Before looking up a name, `install` (including repair) and `uninstall` (also `remove`)
+take a nonblocking exclusive `flock` on the AVD home directory itself. This covers aliases of the same home
+and survives replacement of an AVD folder. The shell holds fd 6 through the command. Only uninstall also
+takes the Start lock, always second. Studio and older scripts do not take the home lock. `scripts/check-avd.sh`
+holds it through another path and checks busy refusals and read-only status.
 
 **Start.** Studio runs `shim [-netdelay X -netspeed Y] [boot flags] -avd NAME [-qt-hide-window -grpc-use-token
 -idle-grpc-timeout 300]` with `ANDROID_AVD_HOME` and `ANDROID_HOME` set. `apksim emulator` (bash builtins) takes
@@ -287,9 +323,14 @@ or APK. It writes its pid, with no newline, to `NAME.avd/hardware-qemu.ini.lock`
 with a `\0` delimiter, so a newline would make it 0); the sandboxed JVM cannot write there. One instance per AVD: a
 start that finds that pid alive and this AVD's prints `FATAL | NAME is already running`, and the look and the write are
 one step (under a `flock` on `apksim-start.lock`, which the kernel drops with its process; `uninstall` takes it too), else the second of two starts would take the first one's place in the
-lock file and `uninstall` could remove a running AVD. **Wipe Data:** Studio
-does not pass `-wipe-data`; it deletes the folder's other entries, `apksim-app-data` among them (`install` writes it
-for a new AVD, a repair leaves it missing). A start that finds it gone writes a new id into it, and every start passes the id on as `--avd-wipe ID`.
+lock file and `uninstall` could remove a running AVD.
+
+**Wipe Data.** Studio deletes `apksim-app-data` and keeps both `NAME.ini` and `config.ini`. It does not pass
+`-wipe-data`. A repair restores a missing `apksim-app-data` with `kept` only when both of those ini files are
+absent. Older installers could leave just the ownership marker, then write one or both ini files on retry
+without ever writing `apksim-app-data`. That state looks like a pending wipe even after upgrading and repairing.
+Back up the app's data before starting such an AVD. A start that finds `apksim-app-data` gone writes a new id
+into it, and every start passes the id on as `--avd-wipe ID`.
 `Host.usePersistentDataDir` erases the data slot when the id is not the one recorded for it
 (`work/cache/avd-wipes/PKG/NAME@SLOT`), and records it once that is done: so the data goes once per wipe, and a start
 that fails earlier (no APK, a bad `--config`) leaves the wipe to the next one. `install` writes `kept` for an id: a
@@ -319,6 +360,20 @@ alive and its command line names this AVD, so a pid the system has handed to ano
 instance included) blocks neither `uninstall` nor a start. `install` and `uninstall` refuse a folder that another
 `NAME.ini` names too (by `path=` or `path.rel=`), and `uninstall` a `NAME.ini` with no `path=`.
 
+**Uninstall.** Removing just `apksim-app-data` while leaving the ownership marker and `config.ini` looks
+like Studio's Wipe Data, even after repair. Under the Start lock, reserve a private sibling of the registered
+folder, unlink the registration, then rename the folder into that sibling in one step. Never copy or delete
+in place. Check the open registration, folder and lock by device and inode before removal, and the folder
+and lock again after the move. Refuse a symlink for the folder itself or a folder containing the AVD home.
+Only the detached tree gets recursive cleanup. On rename failure, report whether this attempt unlinked
+`NAME.ini` and check the folder identity again. A retry by name without registration finds only the default
+`NAME.avd`, so a surviving folder elsewhere needs manual recovery. If the folder itself is a symlink,
+leave the link and target alone. Removing the registration alone takes the AVD off the list.
+A cleanup error reports the private path. A hard stop can leave a hidden `.apksim-uninstall.*` folder.
+There is no sweep. `scripts/check-avd.sh` swaps the registration,
+folder and lock separately before detach, injects rename and cleanup failures and checks the next Start
+with a stand-in launcher, including pending and issued wipes.
+
 **Measured** (`scripts/avd-check.py`, Android Studio 2026.2.2 with SDK emulator 37.1.11, on clones in a scratch HOME,
 with a private adb server): sdklib's `AvdManager.getAllAvds()` gives the AVD status OK, API 37 and the shim as
 `emulatorBinary`, and leaves `config.ini` alone; `EmulatorCommandBuilder.build()` runs the shim for the tool window,
@@ -327,7 +382,7 @@ quick boot, cold boot and a snapshot; each of those command lines boots `emulato
 started pid, and `adb emu kill` and `ProcessHandle.destroy` each end it; Wipe Data done as `wipeUserData` does it
 (the probe's `wipe`, with sdklib's own `isFoundationalAvdFile` and `updateUserSettings`) leaves the AVD OK and the next
 start boots. `scripts/check-avd.sh` (CI quick check, no Studio, SDK or JVM: a stand-in launcher) covers `avd.sh`
-itself: the files, the refusals, the failed write, Studio's flag sets to launcher arguments, the FATAL lines, Wipe
+itself: the files, the refusals, retries before and after each rename, Studio's flag sets to launcher arguments, the FATAL lines, Wipe
 Data and uninstall's pid check. By hand, in a running Studio 2026.2.2: the Device Manager lists the AVD, a click on Start opens the app's window in
 front of Studio (`applyWindowMode` also calls `orderFrontRegardless`: macOS may refuse the activation, and the window
 then came up behind Studio's) and the row shows Virtual, running, with Stop; a click on Stop ends the instance (`exit 0:
@@ -423,6 +478,50 @@ and unauthenticated, like the worker's adb port. This local check needs Maestro 
 The temporary APKSIM_HOME has no startup cache, so the launcher passes its own state folder (`--startup-cache`, only
 when the cache there fits this install) and the script links `app.aot` and its two stamps. With no cache that fits, the
 starts go without: `APKSIM_NO_TRAIN=1` keeps an installed Mac release from training one in the folder that the end of the
-run deletes. (Not `APKSIM_NOCACHE`, which also leaves the sandbox off.) Translated classes are not shared: each run
-translates the app again.
+run deletes. (Not `APKSIM_NOCACHE`, which also leaves the sandbox off.)
+
+Translated classes: the launcher's own `cache/classes` is only read by a maestro run (`APKSIM_MAESTRO_SEED`, the
+seed, as beamed instances read their build's): `ClassCache` never writes it, and the sandbox refuses it. Each run writes
+its own folder, `cache/maestro-classes/<SHA-256 of the APK>/classes` under the state folder (`--state-folder`, given
+whether or not the AOT cache fits, so the folder is kept without it), which is kept between runs (`APKSIM_MAESTRO_CLASSES`,
+`-Dapksim.maestroClasses`). Under `cache/`, the Linux image keeps it on the cache volume (docs/linux-docker.md). Before
+a run uses it, `maestro.py` removes the folders of other APKs unused for 14 days (real folders named by a SHA-256 only), and then,
+while all the folders together are over `KEPT_MAX_BYTES` (2 GiB), the least recently run ones. A run holds its folder's
+`run.lock` shared until its process ends (`fcntl.flock`, `O_NOFOLLOW`), and a prune takes it exclusively, so a folder in use
+is never removed, at any age, and this run's own APK is never removed. The folder's mtime is the last run's start.
+Where it lives: the state folder above, under `cache/maestro-classes` (the Linux image: the cache volume). To clear it, remove
+`cache/maestro-classes` (or one APK's folder) while no run is going; a run that finds it gone translates again. Reuse depends
+on the build's runtime key (the jar), not on an `app.aot`: an `app.aot` that fits only adds `--startup-cache`, so a run without
+one still keeps and reuses its classes.
+A stop with SIGTERM (`Device.stop`) ends the JVM without `flush()`, so a maestro run registers a shutdown hook that saves what it
+translated since the last idle save (`apksim-class-cache-stop`, within flush's hash budget): a flow of 1.5 s keeps its classes.
+A read of the seed writes nothing: `Pack.open` touches only packs of the run's own folder (`ClassCacheSeedCheck` "look" and
+"stop", in `scripts/check-class-cache-hints.sh`, real ClassCache: the seed's bytes and times unchanged after a read).
+The sandbox allows that one folder (`MAESTRO_REAL` in the profile), only when its path has that shape, its name is the
+APK's SHA-256 (`shasum`, or `sha256sum` where there is none), and no link is on the way (the launcher and `maestro.py`
+never follow one: an APK under test can write its own folder, so it could replace it with a link to another APK's
+folder). An ordinary launch's sandbox refuses every `cache/maestro-classes` folder (`check-sandbox-writes.sh`), so an
+app under test cannot plant packs for another APK's run; the deny rule comes before the allow, which wins for that one
+folder. Otherwise the run gets no folder and translates into its own home: a folder of split APKs, a link on the way, or a
+state folder that cannot be written (a `--user` container) also prints one line and goes on. One folder per APK keeps an
+APK's packs from other APKs' runs. The trust is the APK's: code of an APK under test can change its own folder's packs,
+which only its own later flows load (the same code, so nothing it could not do already). Not done: the launcher's
+`cache/classes` is writable by any normal launch's sandbox (the state folder), so a normal app could still plant a pack
+there that a maestro run reads; that is the same for normal launches and not changed here. The APK is hashed in full at
+each run (launcher and `maestro.py`): a cache keyed by size and time would trust a rewritten file with the same size and
+time, so it stays. `scripts/maestro-classes-check.py` (CI quick check) runs the `maestro.py` side without Maestro (the
+pruning, a split folder, an unwritable state folder included, and a run's start racing another run's prune: the start waits
+for the prune, which holds the exclusive root lock in `cache/maestro-classes` until the run holds its own shared lock);
+`scripts/maestro-launcher-check.py` (CI quick check) checks the arguments the launcher's `maestro` case gives it (`--startup-cache` only with this install's AOT cache); `scripts/check-class-cache-hints.sh` (CI quick check) runs
+the launcher's side with a fake JVM and ClassCache's side in `ClassCacheMaestroCheck`; `check-sandbox-writes.sh` checks
+the sandbox's side on a Mac. The app's data, sdcard, logs and browser stay in the temporary home and are removed with it.
+
+Maestro's own device connection ignores `ANDROID_ADB_SERVER_PORT`: `maestro --device localhost:N` lists devices through
+the server on 5037, hard-coded in the CLI's dadb (`AndroidDeviceConnection`, `DEFAULT_ADB_SERVER_PORT`). A probe with a
+fake server on the variable's port got no connection from it. So `scripts/maestro.py` still refuses any other port, and
+the flows keep one adb server; a private server per worker would not hide the other devices from Maestro.
+
+The runner's device behaves as a phone for these Maestro steps. The window roots are sealed as the system seals its nodes, so a window closing mid-walk gives getChild null, not an IllegalStateException (`ShadowSimUiAutomation.rootNode`; bytecode of `AccessibilityNodeInfo.enforceSealed`). `cmd connectivity airplane-mode enable|disable` is `network offline` (`setAirplaneMode`) and `network airplane-off`: disable ends only airplane mode, and the conditions it replaced come back (a launch's `--network`); with airplane mode not on, nothing changes (`Net.airplaneOff`, `Net.beforeAirplane`).
+
+The runner starts with `--soft-keyboard`, so `hideKeyboard`'s Back closes the keyboard, and `-Dapksim.picker=screen`: a headless file picker opens an on-screen picker over the requester with the newest matching files under Pictures, DCIM or Download (30 at most, `ActivityResults.matchingFiles`, `PickerScreen`); a tap picks, Back cancels (and releases the thumbnails too: a `picker` event, `scripts/check-picker-back.py`). Its type match is Android's MimeTypeMap (`ActivityResults.mimeOf`), so .heic and .mkv match too. After the requester is recreated, the screen moves to the new activity (`PickerScreen.moveTo`), so the request stays answerable. An app's own locale is cleared with its slot's `app-locales.properties` (`scripts/maestro.py` `clear`). Not done: other `cmd` services Maestro may call.
 In the Linux image, `docs/linux-docker.md` "Maestro in Docker" has what to add; the script names every missing thing at once.

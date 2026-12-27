@@ -5,6 +5,7 @@ import dev.apksim.client.ApksimFrames;
 import dev.apksim.client.ApksimInfo;
 import dev.apksim.client.ApksimInstance;
 import dev.apksim.client.ApksimLaunch;
+import dev.apksim.client.ApksimLogLine;
 import dev.apksim.client.ApksimShellResult;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -23,7 +24,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.imageio.ImageIO;
 
 /**
@@ -313,10 +316,40 @@ public class ClientCheck {
     check("a stream asked for after the end says the same", after.startsWith("the app has ended (exit 0"), after);
   }
 
+  /** Use a display small enough that shell() delivers the whole frame, including its last pixel. */
+  private static void screencap(ApksimInstance app) throws Exception {
+    app.run("device 181x223@1");
+    app.run("settle");
+    ApksimShellResult png = app.shell("screencap", "-p");
+    var image = ImageIO.read(new ByteArrayInputStream(png.output()));
+    int w = image.getWidth(), h = image.getHeight();
+    var expected = java.nio.ByteBuffer.allocate(16 + w * h * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    expected.putInt(w).putInt(h).putInt(1).putInt(0);
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        int c = image.getRGB(x, y);
+        expected.put((byte) (c >> 16)).put((byte) (c >> 8)).put((byte) c).put((byte) (c >>> 24));
+      }
+    }
+    ApksimShellResult raw = app.shell("screencap", "-d", "0");
+    check("raw screencap matches the display PNG after resize", raw.equals(new ApksimShellResult(0, expected.array(), false)), raw.output().length);
+    String path = "/data/local/tmp/client-check";
+    for (String file : List.of(path, path + ".png")) {
+      ApksimShellResult saved = app.shell("screencap", file);
+      check("screencap to " + file, saved.status() == 0 && saved.output().length == 0
+          && app.shell("cat", file).equals(file.endsWith(".png") ? png : raw), saved);
+    }
+    ApksimShellResult denied = app.shell("screencap", "/system/refused");
+    check("screencap refuses a read-only destination", denied.status() == 1
+        && denied.text().equals("Error opening file: /system/refused (Read-only file system)\n"), denied.status());
+  }
+
   private static void launches(Path launcher, Path apk) throws Exception {
     List<String> output = new CopyOnWriteArrayList<>();
+    List<ApksimLogLine> log = new CopyOnWriteArrayList<>();
     List<ApksimLaunch.Command> commands = new CopyOnWriteArrayList<>();
-    ApksimInstance app = ApksimLaunch.of(launcher, apk).options("--headless", "--device", "tablet").output(output::add)
+    ApksimInstance app = ApksimLaunch.of(launcher, apk).options("--headless", "--device", "tablet",
+        "--jvm", "-Dapksim.verbose=true").output(output::add).log(log::add)
         .processBuilder(command -> {
           commands.add(command);
           return new ProcessBuilder(command.arguments());
@@ -360,13 +393,40 @@ public class ClientCheck {
       app.run("resume");
       String odd = "it's \"two  words\" & more; $HOME \\ é\nline 2";
       ApksimShellResult echo = app.shell("echo", odd);
-      check("the shell gets an argument as it is", echo.status() == 0 && echo.output().equals(odd + "\n"), echo);
-      check("a pipe character is an argument too", app.shell("echo", "a", "|", "b").output().equals("a | b\n"), app.shell("echo", "a", "|", "b"));
+      check("the shell gets an argument as it is", echo.status() == 0 && echo.text().equals(odd + "\n") && !echo.truncated(), echo);
+      check("a pipe character is an argument too", app.shell("echo", "a", "|", "b").text().equals("a | b\n"), app.shell("echo", "a", "|", "b"));
       ApksimShellResult start = app.shell("am", "start", "-W", "-n", "dev.apksim.gapsfixture/.Main");
-      check("starts an activity", start.status() == 0 && start.output().contains("Status: ok"), start);
+      check("starts an activity", start.status() == 0 && start.text().contains("Status: ok"), start);
       ApksimShellResult noStart = app.shell("am", "start", "-n", "dev.apksim.gapsfixture/.Nope");
-      check("an activity that is not there is a status", noStart.status() != 0 && noStart.output().contains("does not exist"), noStart);
-      check("a command that prints nothing", app.shell("true").equals(new ApksimShellResult(0, "")), app.shell("true"));
+      check("an activity that is not there is a status", noStart.status() != 0 && noStart.text().contains("does not exist"), noStart);
+      check("a command that prints nothing", app.shell("true").equals(new ApksimShellResult(0, new byte[0], false)), app.shell("true"));
+      ApksimShellResult png = app.shell("screencap", "-p"), whole = app.shell("screencap");
+      check("bytes that are no text arrive as they are", png.status() == 0 && !png.truncated() && ImageIO.read(new ByteArrayInputStream(png.output())) != null, png);
+      check("a long output says that it was cut", whole.status() == 0 && whole.truncated() && whole.output().length == 256 * 1024, whole);
+      String said = "tab\there \\n é";
+      Instant before = Instant.now();
+      app.shell("log", "-p", "w", "-t", "ClientCheck", said);
+      app.shell("log", "-t", "ClientCheck", "two\nlines");
+      List<ApksimLogLine> mine = List.of();
+      for (int i = 0; i < 50 && mine.size() < 3; i++) {
+        Thread.sleep(20);
+        mine = log.stream().filter(l -> l.tag().equals("ClientCheck")).toList();
+      }
+      check("reads the app's log", mine.size() == 3 && mine.get(0).level() == 'W' && mine.get(0).message().equals(said)
+          && Duration.between(before, mine.get(0).time()).abs().toSeconds() < 5 && mine.get(1).level() == 'I'
+          && mine.get(1).message().equals("two") && mine.get(2).message().equals("lines"), mine);
+      int turned = log.size();
+      for (int i = 0; i < 6; i++) { // showing the log on stderr, or no more, must not make a hole in it
+        app.command(i % 2 == 0 ? "logcat on" : "logcat off");
+        app.command(i % 2 == 0 ? "rotate right" : "rotate left"); // which ends the activity, and logs that
+      }
+      List<String> ends = List.of();
+      for (int i = 0; i < 50 && ends.size() < 6; i++) {
+        Thread.sleep(20);
+        ends = log.subList(turned, log.size()).stream().map(ApksimLogLine::message).filter(m -> m.endsWith("in: DESTROYED")).toList();
+      }
+      check("all of it, while logcat is turned on and off", ends.size() == 6, ends);
+      screencap(app);
       token = Files.readString(commands.get(0).folder().resolve("token"));
       check("keeps the token out of the arguments and the output",
           !commands.get(0).arguments().toString().contains(token) && !output.toString().contains(token), commands);
@@ -382,6 +442,8 @@ public class ClientCheck {
     check("close ends it with quit", exit.status() == 0 && exit.reason().contains("quit"), exit);
     check("no process is left", ProcessHandle.of(pid).map(p -> !p.isAlive()).orElse(true), pid);
     check("the app's output was passed on", output.stream().anyMatch(l -> l.startsWith("[apksim] ")), output.size());
+    // Wait for exit above so the output reader has drained. The PNG fallback would pass the pixel check too.
+    check("the resized opaque display skips PNG", output.contains("[apksim] screencap: direct RGBA 181x223"), "no direct copy");
     String after = failure(() -> app.command("ping"));
     check("a command after the end says how it ended", after.contains("exit 0"), after);
     app.close(); // twice is once
@@ -389,6 +451,47 @@ public class ClientCheck {
     try (ApksimInstance timed = ApksimLaunch.of(launcher, apk).options("--headless", "--timeout", "8").start()) {
       ApksimExit end = timed.onExit().get(30, TimeUnit.SECONDS);
       check("an app that ends by itself tells the client", end.status() == 124 && !end.reason().isEmpty(), end);
+    }
+
+    List<ApksimLogLine> last = new CopyOnWriteArrayList<>();
+    try (ApksimInstance crashes = ApksimLaunch.of(launcher, apk).options("--headless").log(last::add).processBuilder(command -> {
+      ProcessBuilder b = new ProcessBuilder(command.arguments());
+      b.environment().put("APKSIM_LOGCAT", "1");  // which shows the log on stderr too, and takes none of it from the client
+      return b;
+    }).start()) {
+      check("the log has the app's start", last.stream().anyMatch(l -> l.message().contains("dev.apksim.gapsfixture.Main")), last);
+      String end = failure(() -> {
+        crashes.command("open gapsfixture://throw");
+        while (true) crashes.run("ping");
+      });
+      crashes.onExit().get(5, TimeUnit.SECONDS);
+      check("a crash's trace is in the log when the end is told", end.contains("exit 10") && last.stream().anyMatch(l -> l.level() == 'E'
+          && l.tag().equals("AndroidRuntime") && l.message().startsWith("FATAL EXCEPTION")), last);
+    }
+
+    // A listener that stops for a while: more is logged than the connection (a long tag fills it) and the log hold.
+    CountDownLatch go = new CountDownLatch(1);
+    String tag = "Flood" + "d".repeat(2000);
+    AtomicInteger flood = new AtomicInteger();
+    List<String> missed = new CopyOnWriteArrayList<>();
+    try (ApksimInstance busy = ApksimLaunch.of(launcher, apk).options("--headless").log(l -> {
+      if (l.tag().equals("apksim")) missed.add(l.message());
+      if (!l.tag().equals(tag)) return;
+      flood.incrementAndGet();
+      try {
+        go.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }).start()) {
+      for (int i = 0; i < 8; i++) busy.shell("log", "-t", tag, "x\n".repeat(4999) + "x");
+      go.countDown();
+      int all = 0;
+      for (int i = 0; i < 100 && all != 40_000; i++) {
+        Thread.sleep(100);
+        all = flood.get() + missed.stream().filter(m -> m.contains(" lines of the app's log missed")).mapToInt(m -> Integer.parseInt(m.split(" ")[0])).sum();
+      }
+      check("a slow listener is told how many lines it missed", all == 40_000 && !missed.isEmpty(), flood + " read, " + missed);
     }
 
     Path notAnApk = Files.writeString(Files.createTempFile("client-check", ".apk"), "not an APK");

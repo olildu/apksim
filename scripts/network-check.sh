@@ -161,4 +161,15 @@ drive 'network online' 'wait 1000' >/dev/null
 expect "online after an offline launch" "$(fetch Fetch okhttp:)" '^okhttp: 200 Hello, apksim! \[recorded\]'
 expect "connectivity back" "$(text connectivity:)" '^connectivity: (wifi|cellular|vpn|other)'
 stop
+
+echo "== airplane mode (cmd connectivity airplane-mode disable is network airplane-off) ends only airplane mode"
+start airplane.log "" -- --network replay @OUT@/rec.har
+drive 'network latency 1500' >/dev/null
+expect "airplane-off with airplane mode not on leaves the conditions" "$(drive 'network airplane-off')" '^network airplane-off -> ok$'
+expect "conditions after it" "$(drive network)" '^network -> network: .*rtt 1500 ms'
+drive 'network offline' >/dev/null
+expect "airplane mode on" "$(drive network)" '^network -> network: .*, offline; '
+expect "airplane-off gives back the conditions airplane mode replaced" "$(drive 'network airplane-off')" '^network airplane-off -> network: .*rtt 1500 ms'
+expect "conditions after airplane-off" "$(drive network)" '^network -> network: .*rtt 1500 ms'
+stop
 echo "network check passed"

@@ -58,6 +58,25 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   sleep at 8 ms. ExoPlayer's timed work runs on another looper whose deadlines the main queue cannot see.
   A 250 ms clock jump between pictures made the player drop late frames (#859, media.md). A paused player
   can retain its codec indefinitely, so an open codec alone does not keep the loop waking.
+  Any other looper's delayed message bounds the sleep too, since only this loop moves the clock it waits for: a
+  HandlerThread that waits with a timeout is listed for as long as it waits (`ShadowLooperTimers.nativePollOnce`, running
+  instances only, and not one given `--realtime-clock`, which is for test runs: its timers are as late as before), and one
+  that starts a wait shorter than the sleep going on shortens it. Busy loopers, ones
+  without a timer and ones that have quit are not listed. The clock stands still during a sleep, so a message
+  posted then has a time that is too early by as much as the loop has slept: its delay is counted from the post, and
+  the sleep is shortened in place, unless anything else came: a message for the main queue, due or not, or a wake takes
+  its turn (`mainPosted`). Robolectric's poll ends for a delayed one but does not see it when asked again, and a
+  HandlerThread that posted 16 ms to the main thread and then 100 ms to itself had the first come with the second. A turn of the loop for a HandlerThread's message, instead of shortening the sleep,
+  would move the clock past the message's time: `Host.wake` ran a
+  20 ms message after 0.2 ms. Its time is left alone, so a turn for another reason in between still runs it early.
+  Measured on a still screen (2026-12-25, 5 interleaved runs, medians): a HandlerThread's `postDelayed(5)` chain took 6.1 ms
+  a step, before 252; `postDelayed(50)` 51.6 (252); one `postDelayed(20)` posted from a plain thread came after 22 ms (168).
+  An idle app's CPU did not change with no timer, one 60 s away or one every second; 50 threads with a 1 s timer each
+  took 2.1% of a core (1.0%). `timer-check.py --looper-only` checks it (CI smoke). The lost main message is too rare to
+  wait for (3 of 200 posts at best); `--hold-loop DEBUG_PORT` stops the loop where it decides to sleep on, and 9 of 30 came
+  after 115 ms, now none. A 5 ms chain now costs what
+  its turns do: 1.8% of a core (0.5%). Not done: a delayed message a worker posts to the main queue during a sleep ends
+  it and runs early by as much as the loop had slept (`postDelayed(50)`: median 0.2 to 0.5 ms, before this too).
   `Host.Memory`: once the screen has been still for 2 s and the footprint has grown by
   cold `-Dapksim.idleGcMB` (64, lowered from 256) since the last check, GPU/HWUI caches are trimmed (`TRIM_MEMORY_UI_HIDDEN`) and a full collection runs then (HotSpot does not count native memory);
   when the Mac's memory pressure rises above normal GpuBitmaps' caches, pooled Metal render targets (`GpuNative.trimPools`) and HWUI caches (`HardwareRenderer.trimMemory(TRIM_MEMORY_COMPLETE)`) go and a collection runs at once, and a
@@ -130,6 +149,18 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   instrumentation retain their separate paths. See scripts/check-activity-results.py.
   A device may defer the stop until a window transition ends. Host stops the caller once covered, so a
   child that finishes during that transition can still see a different sequence (test-app.md, result-fixture).
+  The two special-access starts (`SpecialAccess`, `SpecialAccessActivity`) resolve to a low-priority Settings component
+  for an APK declaring SYSTEM_ALERT_WINDOW or the accessibility service action. AppInfo records that and the
+  supportsPictureInPicture flag in the manifest pass so other APKs skip setup. Host starts a local activity as for
+  Wear tiles, with the APK's context. Back from a detail goes to its list, then finish delivers RESULT_CANCELED and
+  resumes the caller. Both starts work without a result too. The general Settings fallback is unchanged.
+  A caller that enters PiP (also from userLeaving) stays paused. `ShadowSimActivity.guide` saves its window attributes,
+  sizes it to the requested aspect, takes focus and input away and calls onPictureInPictureModeChanged. arrange puts
+  it above Settings and restores it before resume. A request that did not accompany a Settings start expires at
+  the end of that turn, including one from Home. DeviceControls passes the guide parameters to the new caller
+  on recreation and process-death, which saves its own window size before pinning. No auto-entry, dragging,
+  media controls or separate task. A
+  handheld APK declaring both special access and PiP gets the feature unless --feature turns it off.
   The stack is kept as a device's activity manager keeps it (`Host.arrange`, where every
   path that changes it ends: start, finish (of the top or of one below it), `home`/`resume`, configuration changes,
   `recreate`, `process-death`, test runs' launches): the top resumed; below it, while everything above is translucent or floating (a
@@ -140,7 +171,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   and popups hide with it (a destroyed activity's leaked ones are removed: `Host.destroyActivity`, as
   `WindowManagerGlobal.closeAll`, issue 614; not for configuration-change recreates), and a hidden window is
   FLAG_NOT_TOUCHABLE meanwhile (Robolectric's UiAutomation injection reads only that, and ranks dialogs above every
-  activity window). Before, a rotation left the whole stack resumed,
+  activity window). A dialog or popup added after its activity stopped is hidden the same way at the next loop turn (`Host.hideLateWindows`, only when the window list changed; a toast, a window of an application context and the activity's own decor are left out; one that another looper is still adding, with no parent yet, is looked at again 1 ms later): `setWindowVisible` hides a stopped activity's windows only at the stop, so a late one showed over the activity in front and took its focus and touches. Hiding it gives the focus back to the topmost visible window (`focusTop`), after the hide: a dialog on another looper is hidden there, asynchronously, and the focus is posted to the main looper after that (`setSecondaryWindowVisible`, refocus), else the activity in front stays without focus (`result-fixture`'s Late and Cover, checked by `scripts/check-activity-results.py`). It shows again with the activity. Before, a rotation left the whole stack resumed,
   and finishing the top of a recreated stack left nothing on screen. In test runs a finish only brings activities
   up (a test may have launched several side by side), and UiDevice rotation restores each activity's own state
   (Robolectric's instrumentation recreates ActivityScenario's activities itself on `setQualifiers`).
@@ -148,6 +179,24 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   can be a hidden, empty or non-focusable overlay with a callback of its own. Sending Back there could leave
   the activity below resumed. A visible, sized, focusable dialog still takes priority over the activity.
   `scripts/overlay-input-check.py` opens a detail under a full overlay and closes it by both routes.
+- `key BACK` (the control command: an unmodified KEYCODE_BACK) takes the same path as `back`, so an app with predictive
+  back gets it in its own callback, as a device delivers it (`dispatchPredictiveBack`; a `BackEvent` with EDGE_NONE
+  starts an OnBackAnimationCallback, then `onBackInvoked`; `Host.backInvoked` does it for test runs too). An app not
+  opted in gets ViewRootImpl's compatibility callback for both, which re-sends the key through the window's input
+  pipeline, so `onKeyPreIme` and `dispatchKeyEventPreIme` run (`scripts/back-fixture-check.sh`, "dropdown" cases). The
+  key does not skip that callback: `sendKey` goes straight to the DecorView, which skips the pre-IME stage. With the soft
+  keyboard up, both keys put it away first (`backClosesKeyboard`, `isBack`) and the app does not see them.
+  `adb keyevent 4` is the `back` command (AdbShell). `scripts/key-back-check.sh` (ci-smoke's app leg) closes the test app's
+  place page with `key BACK`; it passes with the manifest's back flags off too, so the flags are tested by the manifest facts.
+- `backgesture start`: an opted-in app's Back goes to its default callback (the activity's `mDefaultBackCallback`, which
+  calls `ActivityClient.onBackPressed`, not the app's `onBackPressed`), so an override of `onBackPressed` answers
+  `target=app` only for an app not opted in. `scripts/back-fixture-check.sh` ("gesture") checks the opted-in activity.
+- The back-callback flags (ApplicationInfo's and ActivityInfo's `enableOnBackInvokedCallback`): the application's, unless an
+  activity says its own. An `<activity-alias>` takes its target's, as the framework reads the attribute for activities
+  only (AppInfo's manifest pass for the launch APK, `ManifestProperties.backInvoked` for the others, and
+  ShadowSimPackageParser's `addBackInvoked`). `testapks/manifest-fixture` checks them with Main, Alias and the application
+  set differently; without `addBackInvoked` the Main and Alias facts fail. Split APKs' activities get none: only the base
+  APK's manifest is read.
 - `Host.recordIfRunning` (issue 1079): a window's display list is recorded at the end of its traversal, where
   ViewRootImpl draws it (`ShadowSimViewRootImpl.draw`), so its views' draw code runs inside the Choreographer's frame. On a device
   the whole frame (callbacks, measure, layout, draw) is one message of the main looper, before any the frame posted. The
@@ -211,6 +260,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   be the crash) and `Standby.haltNow` always halts with 10 (`ci-smoke.sh` crashes the app with its heap full), the client told first; `-Dapksim.crashTest.failCleanup=true`
   makes the cache save throw, to check it. Test runs install nothing: AndroidJUnitRunner's handler
   (MonitoringInstrumentation's, set in its onCreate) logs and the test goes on (`UncaughtExceptionTest`).
+  Once committed to exit, `Crashes.terminate` clears a pending interrupt once. Otherwise the decoder can still
+  have a response queued when the crash bundle takes its HAR snapshot, and `FlightRecorder.awaitSaves` can
+  return before a previous save finishes. Leave the flag clear for the standalone HAR flush in `Standby.haltNow`
+  too. Later interrupts and the existing time limits still apply (including 30 s for earlier saves).
+  `python3 scripts/crash-capture-check.py` runs the handler in disposable JVMs with a blocked decoder and save
+  worker, reads the files after exit 10 and checks that log-only mode keeps the interrupt.
 - Fatal signals (a JVM crash in native code, issue 523): the launcher gives every launch that is not serve's or beam's
   `-XX:ErrorFile=STATE/tmp/PID/hs_err_pid%p.log` (its scratch: writable under the sandbox, kept until the next launch's
   sweep, which also covers a warm launch's standby, whose PID is the instance's) and `-XX:OnError` running `apksim

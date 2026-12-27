@@ -112,6 +112,7 @@ public final class TestActivities {
       Thread.sleep(millis);  // also its checks: a negative value throws, an interrupt throws
       return;
     }
+    if (UiaAdaptive.ON) millis = UiaAdaptive.pollInterval(millis);
     pumpFor(TimeUnit.MILLISECONDS.toNanos(millis));
   }
 
@@ -591,7 +592,7 @@ public final class TestActivities {
             // can take the app for one without callbacks while the activity has them (Activity.onKeyUp then
             // ignores BACK), so that one stands for "no app callback": the activity's back, which runs androidx's
             // OnBackPressedDispatcher and ends in Activity.onBackInvoked (ActivityClient.onBackPressed below).
-            if (top != null && !top.getClass().getName().startsWith("android.view.ViewRootImpl")) top.onBackInvoked();
+            if (top != null && !top.getClass().getName().startsWith("android.view.ViewRootImpl")) Host.backInvoked(top);
             else a.onBackPressed();
           }
           return true;
@@ -680,6 +681,62 @@ public final class TestActivities {
    */
   @Implements(Activity.class)
   public static class ShadowSimActivity extends org.robolectric.shadows.ShadowActivity {
+    // A request before startActivity or in onUserLeaveHint is for the Settings start on this loop turn.
+    // Only a pinned window remains in PiP after Host has drained the starts.
+    private android.app.PictureInPictureParams picture;
+    private android.view.WindowManager.LayoutParams fullSize;
+    private boolean repin;
+
+    @Implementation
+    @Override protected void enterPictureInPictureMode() {
+      if (testRun()) super.enterPictureInPictureMode();
+      else enterPictureInPictureMode(null);
+    }
+
+    @Implementation
+    @Override protected boolean enterPictureInPictureMode(android.app.PictureInPictureParams params) {
+      if (testRun()) return super.enterPictureInPictureMode(params);
+      if (!realActivity.getActivityInfo().supportsPictureInPicture()
+          || !realActivity.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+        return false;
+      }
+      picture = params;
+      return Host.requestGuide(realActivity);
+    }
+
+    @Implementation
+    @Override protected boolean isInPictureInPictureMode() {
+      return testRun() ? super.isInPictureInPictureMode() : fullSize != null || repin || Host.requestedGuide(realActivity);
+    }
+
+    /** Carry the request to the new activity, which has its own full-size window attributes. */
+    static void replaced(Activity old, Activity replacement) {
+      if (old == replacement || !(Shadow.extract(old) instanceof ShadowSimActivity was) || was.fullSize == null) return;
+      ShadowSimActivity now = Shadow.extract(replacement);
+      now.picture = was.picture;
+      now.repin = true;
+    }
+
+    /** A guide is the caller's live window, paused and drawn above Settings without taking its focus or input. */
+    boolean guide(boolean overSettings) {
+      boolean pin = overSettings && isInPictureInPictureMode();
+      repin = false;
+      if (pin) {
+        boolean entering = fullSize == null;
+        if (entering) {
+          fullSize = new android.view.WindowManager.LayoutParams();
+          fullSize.copyFrom(realActivity.getWindow().getAttributes());
+        }
+        SpecialAccessActivity.pin(realActivity, picture);
+        if (entering) realActivity.onPictureInPictureModeChanged(true, realActivity.getResources().getConfiguration());
+      } else if (fullSize != null) {
+        realActivity.getWindow().setAttributes(fullSize);
+        fullSize = null;
+        realActivity.onPictureInPictureModeChanged(false, realActivity.getResources().getConfiguration());
+      }
+      return pin;
+    }
+
     @Implementation
     @Override
     protected void onBackPressed() {
@@ -744,6 +801,10 @@ public final class TestActivities {
       Exits.finishing(realActivity, "finish");  // who, for the exit line if it was the last activity
       Bundles.finishing(realActivity);  // a failure bundle's tree, while this activity's windows are still there
       super.finish();
+      Intent intent = realActivity.getIntent();
+      if (intent != null && "android.appwidget.action.APPWIDGET_CONFIGURE".equals(intent.getAction()) && getResultCode() == Activity.RESULT_OK) {
+        AppWidgets.configured(intent);
+      }
       if (testRun()) {
         Activity a = realActivity;
         post(() -> finished(a));
@@ -1233,6 +1294,7 @@ public final class TestActivities {
     @Override
     protected android.content.ComponentName startService(Intent service) {
       android.content.ComponentName c = super.startService(service);
+      if (AppProcesses.on && AppProcesses.startService(service)) return c;
       if (!testRun()) BackgroundWork.startService(service);
       return c;
     }
@@ -1241,6 +1303,8 @@ public final class TestActivities {
     @Override
     protected boolean stopService(Intent service) {
       boolean recorded = super.stopService(service);
+      Boolean elsewhere = AppProcesses.on ? AppProcesses.stopService(service) : null;
+      if (elsewhere != null) return elsewhere;
       return testRun() ? recorded : BackgroundWork.stopService(service);
     }
 
@@ -1451,10 +1515,15 @@ public final class TestActivities {
   public static class ShadowSimActivityClient {
     @Implementation
     protected void onBackPressed(IBinder token, IRequestFinishCallback callback) {
-      if (!testRun()) return;
       Activity target = null;
       for (Activity a : withWindows()) if (a.getActivityToken() == token) target = a;
       if (target == null) return;
+      // Not a test run: the same as ShadowSimActivity.onBackPressed there (a launcher's root goes to the back, else
+      // finish). Platform back reaches here through Activity.onBackInvoked, so this must not call onBackPressed again.
+      if (!testRun()) {
+        if (!Host.moveRootToBack(target)) target.finish();
+        return;
+      }
       Intent in = target.getIntent();
       boolean fromLauncher = in != null && Intent.ACTION_MAIN.equals(in.getAction()) && in.hasCategory(Intent.CATEGORY_LAUNCHER);
       Activity a = target;
@@ -1572,7 +1641,13 @@ public final class TestActivities {
         // The device's configuration, about to be given to the new process: a device says 0 (no bold text), Robolectric's
         // qualifiers leave FONT_WEIGHT_ADJUSTMENT_UNDEFINED (Integer.MAX_VALUE). Later ones leave it, so it stays 0.
         org.robolectric.android.Bootstrap.getConfiguration().fontWeightAdjustment = 0;
-        if (testRun()) oneLifecycleMonitor(self);
+        if (testRun()) {
+          oneLifecycleMonitor(self);
+          // Robolectric initialized this test's instrumentation without the watcher that am instrument supplies.
+          if (TestRunnerSetup.reporter != null) {
+            ReflectionHelpers.setField(Instrumentation.class, self, "mWatcher", TestRunnerSetup.watcher());
+          }
+        }
       }
       org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).onCreate(arguments);
     }
@@ -1677,7 +1752,7 @@ public final class TestActivities {
       if (testRun()) AppCallbacks.adopt(app);  // the process's Application callbacks, before its providers and onCreate
       boolean instance = !testRun() && System.getProperty("apksim.package") != null;
       if (instance) {
-        if (Boolean.getBoolean("apksim.logcat")) org.robolectric.shadows.ShadowLog.stream = System.err;
+        if (Boolean.getBoolean("apksim.logcat")) AdbLog.showOn(System.err);
         try {
           Host.usePersistentDataDir(app);
         } catch (Exception e) {
@@ -1849,7 +1924,7 @@ public final class TestActivities {
       // one is unbound as usual. Only a connection whose every bind was refused has nothing to call back.
       boolean wasRefused = refused.remove(connection);
       // (Both: one connection may be bound to a service here and to another app's.)
-      boolean remote = RemoteServices.unbind(connection);
+      boolean remote = RemoteServices.unbind(connection) | (AppProcesses.on && AppProcesses.unbind(connection));
       boolean external = ExternalBinders.unbind(connection);
       if (!BoundServices.of(RuntimeEnvironment.getApplication()).unbind(connection) && !remote && !external) {
         List<android.content.ServiceConnection> robolectric = ReflectionHelpers.getField(this, "boundServiceConnections");
@@ -1876,7 +1951,8 @@ public final class TestActivities {
     private int bindHere(Intent intent, int flags, java.util.concurrent.Executor executor, android.content.ServiceConnection connection) {
       // What a test set up through ShadowApplication stays Robolectric's.
       if (setUpByTest(intent)) return ExternalBinders.NOT_HANDLED;
-      if (!BoundServices.of(RuntimeEnvironment.getApplication()).bind(intent, flags, executor, connection)
+      if (!(AppProcesses.on && AppProcesses.bind(intent, flags, executor, connection))
+          && !BoundServices.of(RuntimeEnvironment.getApplication()).bind(intent, flags, executor, connection)
           && !RemoteServices.bind(intent, flags, executor, connection)) {
         int ext = ExternalBinders.bind(intent, executor, connection);
         if (ext == ExternalBinders.REFUSED) {

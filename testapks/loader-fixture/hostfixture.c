@@ -67,6 +67,164 @@ extern int posix_strerror_r(int, char *, size_t) __asm__("strerror_r");
 
 static void *join_itself(void *arg) { return (void *)(intptr_t)pthread_join(pthread_self(), NULL); }
 
+static long double quad_from_bits(uint64_t hi, uint64_t lo) {
+  uint64_t b[2] = {lo, hi};
+  long double v;
+  memcpy(&v, b, 16);
+  return v;
+}
+static void quad_to_bits(long double v, uint64_t *hi, uint64_t *lo) {
+  uint64_t b[2];
+  memcpy(b, &v, 16);
+  *lo = b[0];
+  *hi = b[1];
+}
+static int quad_is_nan(uint64_t hi, uint64_t lo) {
+  return (hi >> 48 & 0x7fff) == 0x7fff && ((hi & ((1ull << 48) - 1)) || lo);
+}
+
+static const char *check_sqrtl(void) {
+  // Exact 128-bit IEEE-754 binary128 vectors (specials, 113-bit precision, out-of-double exponents, subnormals).
+  static const struct {
+    const char *name;
+    uint64_t in_hi, in_lo, want_hi, want_lo;
+  } exact[] = {
+      {"+0.0",     0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull},
+      {"-0.0",     0x8000000000000000ull, 0x0000000000000000ull, 0x8000000000000000ull, 0x0000000000000000ull},
+      {"+Inf",     0x7fff000000000000ull, 0x0000000000000000ull, 0x7fff000000000000ull, 0x0000000000000000ull},
+      {"1.0",      0x3fff000000000000ull, 0x0000000000000000ull, 0x3fff000000000000ull, 0x0000000000000000ull},
+      {"4.0",      0x4001000000000000ull, 0x0000000000000000ull, 0x4000000000000000ull, 0x0000000000000000ull},
+      {"2.0",      0x4000000000000000ull, 0x0000000000000000ull, 0x3fff6a09e667f3bcull, 0xc908b2fb1366ea95ull},
+      {"3.0",      0x4000800000000000ull, 0x0000000000000000ull, 0x3fffbb67ae8584caull, 0xa73b25742d7078b8ull},
+      {"0.5",      0x3ffe000000000000ull, 0x0000000000000000ull, 0x3ffe6a09e667f3bcull, 0xc908b2fb1366ea95ull},
+      {"exact113", 0x3fff000020000100ull, 0x0200002000000001ull, 0x3fff000010000000ull, 0x0100000000000000ull},
+      {"1-2^-113", 0x3ffeffffffffffffull, 0xffffffffffffffffull, 0x3ffeffffffffffffull, 0xffffffffffffffffull},
+      {"1-2^-112", 0x3ffeffffffffffffull, 0xfffffffffffffffeull, 0x3ffeffffffffffffull, 0xffffffffffffffffull},
+      {"1+2^-112", 0x3fff000000000000ull, 0x0000000000000001ull, 0x3fff000000000000ull, 0x0000000000000000ull},
+      {"2^10000",  0x670f000000000000ull, 0x0000000000000000ull, 0x5387000000000000ull, 0x0000000000000000ull},
+      {"2^-10000", 0x18ef000000000000ull, 0x0000000000000000ull, 0x2c77000000000000ull, 0x0000000000000000ull},
+      {"LDBL_MAX", 0x7ffeffffffffffffull, 0xffffffffffffffffull, 0x5ffeffffffffffffull, 0xffffffffffffffffull},
+      {"LDBL_MIN", 0x0001000000000000ull, 0x0000000000000000ull, 0x2000000000000000ull, 0x0000000000000000ull},
+      {"sub_min",  0x0000000000000000ull, 0x0000000000000001ull, 0x1fc8000000000000ull, 0x0000000000000000ull},
+      {"sub_odd",  0x0000000000000000ull, 0x0000000000000002ull, 0x1fc86a09e667f3bcull, 0xc908b2fb1366ea95ull},
+      {"sub_hi",   0x0000000000000001ull, 0x0000000000000000ull, 0x1fe8000000000000ull, 0x0000000000000000ull},
+      {"sub_max",  0x0000ffffffffffffull, 0xffffffffffffffffull, 0x1fffffffffffffffull, 0xffffffffffffffffull},
+  };
+  for (size_t i = 0; i < sizeof exact / sizeof exact[0]; i++) {
+    volatile long double arg = quad_from_bits(exact[i].in_hi, exact[i].in_lo);
+    uint64_t hi, lo;
+    quad_to_bits(sqrtl(arg), &hi, &lo);
+    if (hi != exact[i].want_hi || lo != exact[i].want_lo) {
+      FAIL("sqrtl(%s) is %016llx_%016llx, want %016llx_%016llx", exact[i].name,
+           (unsigned long long)hi, (unsigned long long)lo,
+           (unsigned long long)exact[i].want_hi, (unsigned long long)exact[i].want_lo);
+    }
+  }
+  long double (*volatile call_sqrtl)(long double) = sqrtl;
+  static const struct {
+    const char *name;
+    uint64_t hi, lo;
+  } nans[] = {
+      {"-Inf",      0xffff000000000000ull, 0x0000000000000000ull},
+      {"-1.0",      0xbfff000000000000ull, 0x0000000000000000ull},
+      {"-sub_min",  0x8000000000000000ull, 0x0000000000000001ull},
+      {"-LDBL_MAX", 0xfffeffffffffffffull, 0xffffffffffffffffull},
+      {"+qNaN",     0x7fff800000000000ull, 0x0000000000001234ull},
+      {"-qNaN",     0xffff800000000000ull, 0x0000000000000000ull},
+      {"+sNaN",     0x7fff000000000000ull, 0x0000000000000001ull},
+  };
+  for (size_t i = 0; i < sizeof nans / sizeof nans[0]; i++) {
+    uint64_t hi, lo;
+    quad_to_bits(call_sqrtl(quad_from_bits(nans[i].hi, nans[i].lo)), &hi, &lo);
+    if (!quad_is_nan(hi, lo) || !(hi & (1ull << 47))) {
+      FAIL("sqrtl(%s) is %016llx_%016llx, want quiet NaN", nans[i].name,
+           (unsigned long long)hi, (unsigned long long)lo);
+    }
+  }
+  // Rounding modes: 2.0 rounds down in nearest and up in upward; 11.0 rounds up in nearest and down in downward;
+  // 1-2^-113 carries out to 1.0 under FE_UPWARD. All three also pass under bionic's libm/compiler-rt.
+  static const int modes[] = {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO, FE_TONEAREST};
+  static const struct {
+    const char *name;
+    uint64_t in_hi, in_lo;
+    uint64_t want_hi[4], want_lo[4];
+  } rounded[] = {
+      {"2.0", 0x4000000000000000ull, 0x0000000000000000ull,
+       {0x3fff6a09e667f3bcull, 0x3fff6a09e667f3bcull, 0x3fff6a09e667f3bcull, 0x3fff6a09e667f3bcull},
+       {0xc908b2fb1366ea96ull, 0xc908b2fb1366ea95ull, 0xc908b2fb1366ea95ull, 0xc908b2fb1366ea95ull}},
+      {"11.0", 0x4002600000000000ull, 0x0000000000000000ull,
+       {0x4000a887293fd6f3ull, 0x4000a887293fd6f3ull, 0x4000a887293fd6f3ull, 0x4000a887293fd6f3ull},
+       {0x4168ef24f1987216ull, 0x4168ef24f1987215ull, 0x4168ef24f1987215ull, 0x4168ef24f1987216ull}},
+      {"1-2^-113", 0x3ffeffffffffffffull, 0xffffffffffffffffull,
+       {0x3fff000000000000ull, 0x3ffeffffffffffffull, 0x3ffeffffffffffffull, 0x3ffeffffffffffffull},
+       {0x0000000000000000ull, 0xffffffffffffffffull, 0xffffffffffffffffull, 0xffffffffffffffffull}},
+  };
+  for (int m = 0; m < 4; m++) {
+    if (fesetround(modes[m])) FAIL("fesetround(%d) failed before sqrtl", modes[m]);
+    for (size_t i = 0; i < sizeof rounded / sizeof rounded[0]; i++) {
+      uint64_t hi, lo;
+      quad_to_bits(call_sqrtl(quad_from_bits(rounded[i].in_hi, rounded[i].in_lo)), &hi, &lo);
+      if (hi != rounded[i].want_hi[m] || lo != rounded[i].want_lo[m]) {
+        fesetround(FE_TONEAREST);
+        FAIL("sqrtl(%s) mode %d is %016llx_%016llx, want %016llx_%016llx", rounded[i].name, modes[m],
+             (unsigned long long)hi, (unsigned long long)lo,
+             (unsigned long long)rounded[i].want_hi[m], (unsigned long long)rounded[i].want_lo[m]);
+      }
+    }
+  }
+  return NULL;
+}
+
+// Strict IEEE-754 binary128 exception and directed-rounding checks (apksim Mac shim and Linux glibc both pass;
+// bionic's compiler-rt soft-fp helpers leave FE_INVALID clear and ignore FE_TOWARDZERO in __divtf3).
+const char *check_sqrtl_ieee(void) {
+  long double (*volatile call_sqrtl)(long double) = sqrtl;
+  static const struct {
+    const char *name;
+    uint64_t hi, lo;
+    int invalid;
+  } cases[] = {
+      {"-Inf",      0xffff000000000000ull, 0x0000000000000000ull, 1},
+      {"-1.0",      0xbfff000000000000ull, 0x0000000000000000ull, 1},
+      {"-sub_min",  0x8000000000000000ull, 0x0000000000000001ull, 1},
+      {"-LDBL_MAX", 0xfffeffffffffffffull, 0xffffffffffffffffull, 1},
+      {"+qNaN",     0x7fff800000000000ull, 0x0000000000001234ull, 0},
+      {"-qNaN",     0xffff800000000000ull, 0x0000000000000000ull, 0},
+      {"+sNaN",     0x7fff000000000000ull, 0x0000000000000001ull, 1},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    feclearexcept(FE_ALL_EXCEPT);
+    uint64_t hi, lo;
+    quad_to_bits(call_sqrtl(quad_from_bits(cases[i].hi, cases[i].lo)), &hi, &lo);
+    int raised = fetestexcept(FE_INVALID) != 0;
+    if (!quad_is_nan(hi, lo) || !(hi & (1ull << 47)) || raised != cases[i].invalid) {
+      FAIL("sqrtl(%s) is %016llx_%016llx (FE_INVALID=%d, want %d)", cases[i].name,
+           (unsigned long long)hi, (unsigned long long)lo, raised, cases[i].invalid);
+    }
+  }
+  feclearexcept(FE_ALL_EXCEPT);
+  (void)call_sqrtl(quad_from_bits(0x4001000000000000ull, 0));  // 4.0: exact
+  if (fetestexcept(FE_INVALID | FE_INEXACT)) FAIL("sqrtl(4.0) raised an exception");
+  feclearexcept(FE_ALL_EXCEPT);
+  (void)call_sqrtl(quad_from_bits(0x4000000000000000ull, 0));  // 2.0: inexact
+  if (!fetestexcept(FE_INEXACT) || fetestexcept(FE_INVALID)) FAIL("sqrtl(2.0) exceptions mismatch");
+  static const int modes[] = {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO, FE_TONEAREST};
+  static const uint64_t want_lo[4] = {
+      0xffffffffffffffffull, 0xfffffffffffffffeull, 0xfffffffffffffffeull, 0xffffffffffffffffull,
+  };
+  for (int m = 0; m < 4; m++) {
+    if (fesetround(modes[m])) FAIL("fesetround(%d) failed", modes[m]);
+    uint64_t hi, lo;
+    quad_to_bits(call_sqrtl(quad_from_bits(0x3ffeffffffffffffull, 0xfffffffffffffffeull)), &hi, &lo);
+    if (hi != 0x3ffeffffffffffffull || lo != want_lo[m]) {
+      fesetround(FE_TONEAREST);
+      FAIL("sqrtl(1-2^-112) mode %d is %016llx_%016llx, want 3ffeffffffffffff_%016llx",
+           modes[m], (unsigned long long)hi, (unsigned long long)lo, (unsigned long long)want_lo[m]);
+    }
+  }
+  return "ok";
+}
+
 const char *check_numbers(void) {
   // Error 35 is EDEADLK here and EAGAIN on macOS.
   char text[128] = "";
@@ -99,6 +257,8 @@ const char *check_numbers(void) {
   for (size_t i = 0; i < sizeof nearest / sizeof nearest[0]; i++) {
     if (llroundl(wide[i]) != nearest[i] || lroundl(wide[i]) != nearest[i]) FAIL("llroundl of number %zu is %lld", i, llroundl(wide[i]));
   }
+  const char *sqrtl_err = check_sqrtl();
+  if (sqrtl_err) return sqrtl_err;
   static const int modes[] = {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO, FE_TONEAREST};
   static const double up[] = {2, 1, 1, 1}, down[] = {-1, -2, -1, -1};
   volatile double plus = 1.2, minus = -1.2;
@@ -1021,5 +1181,118 @@ const char *check_unix_rights(void) {
   if (n != 1 || pong != 's' || !(sf & FD_CLOEXEC) || sr != 2 || memcmp(sb, "ok", 2)) {
     FAIL("stream recvmsg: n=%zd got=%d fl=%#x sr=%zd '%s'", n, got, sf, sr, sb);
   }
+  return "ok";
+}
+
+// libandroid.so's <android/multinetwork.h> resolver entry points, looked up via dlopen/dlsym so libloaderfixture.so keeps
+// zero missing strong imports on Linux (where only libc's getaddrinfo is shimmed).
+const char *check_multinetwork_dns(void) {
+  void *lib = dlopen("libandroid.so", RTLD_NOW);
+  if (!lib) FAIL("dlopen(libandroid.so): %s", dlerror());
+  int (*gai_net)(uint64_t, const char *, const char *, const struct addrinfo *, struct addrinfo **) =
+      dlsym(lib, "android_getaddrinfofornetwork");
+  int (*res_nquery)(uint64_t, const char *, int, int, uint32_t) = dlsym(lib, "android_res_nquery");
+  int (*res_nsend)(uint64_t, const uint8_t *, size_t, uint32_t) = dlsym(lib, "android_res_nsend");
+  int (*res_nresult)(int, int *, uint8_t *, size_t) = dlsym(lib, "android_res_nresult");
+  void (*res_cancel)(int) = dlsym(lib, "android_res_cancel");
+  if (!gai_net || !res_nquery || !res_nsend || !res_nresult || !res_cancel) FAIL("missing android_res_* symbol in libandroid.so");
+
+  struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *res = NULL;
+  int gr = gai_net(0, "localhost", "80", &hints, &res);
+  if (gr != 0 || !res) FAIL("android_getaddrinfofornetwork(localhost): %d", gr);
+  int fam = res->ai_family;
+  freeaddrinfo(res);
+  if (fam != AF_INET && fam != AF_INET6) FAIL("android_getaddrinfofornetwork family: %d", fam);
+
+  if (res_nquery(0, NULL, 1, 1, 0) != -EINVAL) FAIL("android_res_nquery(NULL) expected -EINVAL");
+  if (res_nquery(0, "", 1, 1, 0) != -EINVAL) FAIL("android_res_nquery(\"\") expected -EINVAL");
+  if (res_nresult(-1, NULL, NULL, 0) != -EBADF) FAIL("android_res_nresult(-1) expected -EBADF");
+
+  int qfd = res_nquery(0, "localhost", 1, 1, 0);
+  if (qfd < 0) FAIL("android_res_nquery(localhost): %d", qfd);
+  struct pollfd pfd = {.fd = qfd, .events = POLLIN};
+  if (poll(&pfd, 1, 5000) <= 0) {
+    res_cancel(qfd);
+    FAIL("poll(android_res_nquery): timeout or errno %d", errno);
+  }
+  uint8_t ans[512] = {0};
+  int rcode = -1;
+  int an = res_nresult(qfd, &rcode, ans, sizeof ans);
+  if (an < 12 || !(ans[2] & 0x80) || rcode != (ans[3] & 0x0f)) {
+    FAIL("android_res_nresult: n=%d flags=%02x%02x rcode=%d", an, ans[2], ans[3], rcode);
+  }
+  if (fcntl(qfd, F_GETFD) != -1) FAIL("android_res_nresult left descriptor %d open", qfd);
+
+  // Small answer buffer: AOSP resNetworkResult returns -EMSGSIZE and closes the descriptor.
+  int tfd = res_nquery(0, "localhost", 1, 1, 0);
+  if (tfd < 0) FAIL("android_res_nquery(trunc): %d", tfd);
+  pfd = (struct pollfd){.fd = tfd, .events = POLLIN};
+  if (poll(&pfd, 1, 5000) <= 0) {
+    res_cancel(tfd);
+    FAIL("poll(trunc): timeout or errno %d", errno);
+  }
+  uint8_t small[12] = {0};
+  int trcode = -1;
+  int tn = res_nresult(tfd, &trcode, small, sizeof small);
+  if (tn != -EMSGSIZE || trcode != 0) FAIL("android_res_nresult(12): got %d rcode=%d want %d/0", tn, trcode, -EMSGSIZE);
+  if (fcntl(tfd, F_GETFD) != -1) FAIL("android_res_nresult(12) left descriptor %d open", tfd);
+
+  // Negative answers: SRV on localhost (NODATA: rcode=0, ancount=0 when res_nsend answers, or -EIO when no resolver
+  // replies; deterministic NODATA is checked offline in dnsfallback.c) and a nonexistent .invalid host (NXDOMAIN:
+  // rcode=3 via res_nsend when UDP DNS is reachable, or -EIO when no reply is received).
+  int nfd = res_nquery(0, "localhost", 1, 33, 0);
+  if (nfd < 0) FAIL("android_res_nquery(localhost SRV): %d", nfd);
+  pfd = (struct pollfd){.fd = nfd, .events = POLLIN};
+  if (poll(&pfd, 1, 5000) <= 0) {
+    res_cancel(nfd);
+    FAIL("poll(localhost SRV): timeout or errno %d", errno);
+  }
+  memset(ans, 0, sizeof ans);
+  rcode = -1;
+  an = res_nresult(nfd, &rcode, ans, sizeof ans);
+  int ancount = an >= 12 ? (((int)ans[6] << 8) | ans[7]) : -1;
+  if (an != -EIO && (an < 12 || !(ans[2] & 0x80) || rcode != 0 || ancount != 0)) {
+    FAIL("android_res_nquery(localhost SRV): n=%d flags=%02x%02x rcode=%d an=%d", an, ans[2], ans[3], rcode, ancount);
+  }
+
+  int xfd = res_nquery(0, "nonexistent-apksim-test.invalid", 1, 1, 0);
+  if (xfd < 0) FAIL("android_res_nquery(invalid): %d", xfd);
+  pfd = (struct pollfd){.fd = xfd, .events = POLLIN};
+  if (poll(&pfd, 1, 8000) <= 0) {
+    res_cancel(xfd);
+    FAIL("poll(invalid): timeout or errno %d", errno);
+  }
+  memset(ans, 0, sizeof ans);
+  rcode = -1;
+  an = res_nresult(xfd, &rcode, ans, sizeof ans);
+  ancount = an >= 12 ? (((int)ans[6] << 8) | ans[7]) : -1;
+  if (an != -EIO && (an < 12 || !(ans[2] & 0x80) || rcode != 3 || ancount != 0)) {
+    FAIL("android_res_nquery(invalid): n=%d flags=%02x%02x rcode=%d an=%d", an, ans[2], ans[3], rcode, ancount);
+  }
+
+  // Raw DNS query for "localhost" IN A with transaction ID 0x4277.
+  static const uint8_t raw_query[] = {
+      0x42, 0x77, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0,
+      0x00, 0x01, 0x00, 0x01,
+  };
+  int sfd = res_nsend(0, raw_query, sizeof raw_query, 0);
+  if (sfd < 0) FAIL("android_res_nsend(localhost): %d", sfd);
+  pfd = (struct pollfd){.fd = sfd, .events = POLLIN};
+  if (poll(&pfd, 1, 5000) <= 0) {
+    res_cancel(sfd);
+    FAIL("poll(android_res_nsend): timeout or errno %d", errno);
+  }
+  memset(ans, 0, sizeof ans);
+  rcode = -1;
+  an = res_nresult(sfd, &rcode, ans, sizeof ans);
+  if (an < 12 || ans[0] != 0x42 || ans[1] != 0x77 || !(ans[2] & 0x80) || rcode != (ans[3] & 0x0f)) {
+    FAIL("android_res_nsend result: n=%d id=%02x%02x flags=%02x%02x rcode=%d", an, ans[0], ans[1], ans[2], ans[3], rcode);
+  }
+
+  int cfd = res_nquery(0, "localhost", 1, 1, 0);
+  if (cfd < 0) FAIL("android_res_nquery for cancel: %d", cfd);
+  res_cancel(cfd);
+  if (fcntl(cfd, F_GETFD) != -1) FAIL("android_res_cancel left descriptor %d open", cfd);
   return "ok";
 }
